@@ -13,6 +13,7 @@ from accounts import AccountStore, parse_uid
 from cancel import RunCancelled
 from exchange import ExchangeRunner
 from ocr_backend import normalize
+from quartermaster import QuartermasterRunner
 from reader import BASE_DIR, LOGIN_KEYWORDS, Reader, find_line, match_score
 from workshop import Workshop
 
@@ -28,6 +29,7 @@ class Launcher:
         self.reader = reader or Reader(config, logger)
         self.workshop = Workshop(config, logger, self.reader)
         self.exchange = ExchangeRunner(config, logger, self.reader)
+        self.quartermaster = QuartermasterRunner(config, logger, self.reader)
 
     def run(self, account: dict | None = None) -> dict:
         label = account["label"] if account else "默认"
@@ -36,6 +38,33 @@ class Launcher:
             + f" 流程开始 {datetime.now():%H:%M:%S}（{label}） "
             + "=" * 24
         )
+        game = self._prepare_game(account)
+        # 顺序：先领取/制造（每天必做、耗时短），再读取工位倒计时。
+        # 交易行子弹和军需处兑换已拆到独立的兑换阶段。
+        if self.config.get("craft", {}).get("enabled", True):
+            try:
+                self.workshop.run(game)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[launcher] 领取/制作流程失败: {exc}")
+            time.sleep(1.5)
+        cancel.check()
+        result = self.reader.read(game)
+        cancel.check()
+        self.log(
+            "[launcher] 读取结果: "
+            + json.dumps(result["timers"], ensure_ascii=False)
+        )
+        if account:
+            result["account"] = account["key"]
+            result["account_label"] = account["label"]
+        if self.config.get("exit_game_after_read", True):
+            self._quit_game(game)
+        return result
+
+    def _prepare_game(self, account: dict | None):
+        label = account["label"] if account else "默认"
         cancel.check()
         if winutil.is_desktop_locked():
             raise LaunchError("当前为锁屏/安全桌面，无法操作游戏")
@@ -61,18 +90,75 @@ class Launcher:
         self._verify_account(game, account)
         self._drive_to_teqin(game)
         time.sleep(2.0)
-        # 顺序：先领取/制造（每天必做、耗时短），再判断今天还要不要进交易行兑换子弹。
-        # 兑换要跑 8 次 OCR/颗且容易卡，放在最后，失败也不影响当天的领取/制作。
-        if self.config.get("craft", {}).get("enabled", True):
+        return game
+
+    def exchange_stage_enabled(self, account: dict | None) -> bool:
+        section = self.config.get("exchange", {})
+        if not section.get("enabled", True):
+            return False
+        key = account["key"] if account else ""
+        return bool((section.get("accounts") or {}).get(key, True))
+
+    def quartermaster_stage_enabled(self, account: dict | None) -> bool:
+        section = self.config.get("quartermaster", {})
+        if not section.get("enabled", False):
+            return False
+        key = account["key"] if account else ""
+        return bool((section.get("accounts") or {}).get(key, True))
+
+    def has_exchange(self, account: dict | None) -> bool:
+        return self.exchange_stage_enabled(account) or self.quartermaster_stage_enabled(account)
+
+    def run_craft(self, account: dict | None = None) -> dict:
+        label = account["label"] if account else "默认"
+        self.log(
+            "=" * 24
+            + f" 制造领取阶段 {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        if not self.config.get("craft", {}).get("enabled", True):
+            self.log("[launcher] 制造功能未启用，跳过")
+            return {"craft": "skipped"}
+        game = self._prepare_game(account)
+        try:
+            results = self.workshop.run(game)
+            self.log(f"[launcher] 制造领取结果: {results}")
+            return {"craft": results}
+        finally:
+            try:
+                self._quit_game(game, "制造领取完成")
+            except RunCancelled:
+                pass
+            except Exception as exc:
+                self.log(f"[launcher] 制造领取退出游戏失败: {exc}")
+
+    def run_exchange(
+        self, account: dict | None = None, supplement_craft: bool = True
+    ) -> dict:
+        label = account["label"] if account else "默认"
+        account_key = account["key"] if account else ""
+        self.log(
+            "=" * 24
+            + f" 兑换阶段 {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        game = self._prepare_game(account)
+        results: dict = {}
+        # 兑换前补制造：有闲置工位就领取/制作，全部生产中会快速跳过
+        if supplement_craft and self.config.get("craft", {}).get("enabled", True):
             try:
                 self.workshop.run(game)
+                results["craft"] = "ok"
             except RunCancelled:
                 raise
             except Exception as exc:
-                self.log(f"[launcher] 领取/制作流程失败: {exc}")
+                self.log(f"[launcher] 兑换前补制造失败: {exc}")
+                results["craft"] = str(exc)
             time.sleep(1.5)
-        if self.config.get("exchange", {}).get("enabled", True):
-            account_key = account["key"] if account else ""
+        elif not supplement_craft:
+            self.log("[launcher] 仅兑换模式：跳过补制造")
+
+        if self.exchange_stage_enabled(account):
             pending = self.exchange.pending_items(account_key)
             if not pending:
                 if self.exchange.items:
@@ -82,6 +168,7 @@ class Launcher:
                     )
                 else:
                     self.log("[launcher] 未配置兑换子弹，跳过交易行")
+                results["exchange"] = "skipped"
             else:
                 self.log(
                     "[launcher] 今日仍待兑换："
@@ -89,25 +176,48 @@ class Launcher:
                     + "，进入交易行"
                 )
                 try:
-                    self.exchange.run(game, account_key)
+                    results["exchange"] = self.exchange.run(game, account_key)
                 except RunCancelled:
                     raise
                 except Exception as exc:
                     self.log(f"[launcher] 交易行兑换失败: {exc}")
+                    results["exchange"] = str(exc)
                 time.sleep(1.5)
+
+        if self.quartermaster_stage_enabled(account):
+            try:
+                results["quartermaster"] = self.quartermaster.run(
+                    game, account_key
+                )
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[launcher] 军需处兑换失败: {exc}")
+                results["quartermaster"] = str(exc)
+            time.sleep(1.5)
+
         cancel.check()
-        result = self.reader.read(game)
-        cancel.check()
+        self._quit_game(game, "兑换完成")
+        return results
+
+    def run_quartermaster(self, account: dict | None = None) -> list[dict]:
+        label = account["label"] if account else "默认"
+        account_key = account["key"] if account else ""
         self.log(
-            "[launcher] 读取结果: "
-            + json.dumps(result["timers"], ensure_ascii=False)
+            "=" * 24
+            + f" 军需处补货 {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
         )
-        if account:
-            result["account"] = account["key"]
-            result["account_label"] = account["label"]
-        if self.config.get("exit_game_after_read", True):
-            self._quit_game(game)
-        return result
+        game = self._prepare_game(account)
+        try:
+            return self.quartermaster.run(game, account_key)
+        finally:
+            try:
+                self._quit_game(game, "军需处补货完成")
+            except RunCancelled:
+                pass
+            except Exception as exc:
+                self.log(f"[launcher] 军需处补货退出游戏失败: {exc}")
 
     def _expected_uid(self, account: dict | None) -> str:
         if not account:
@@ -169,8 +279,8 @@ class Launcher:
         self._quit_game(game)
         raise LaunchError(f"等待 {account['label']} UID 超时，已退出游戏")
 
-    def _quit_game(self, game: winutil.WindowInfo) -> None:
-        self.log("[launcher] 读取完成，退出游戏")
+    def _quit_game(self, game: winutil.WindowInfo, reason: str = "读取完成") -> None:
+        self.log(f"[launcher] {reason}，退出游戏")
         try:
             winutil.activate(game.hwnd)
             winutil.press_alt_f4()
@@ -256,18 +366,28 @@ class Launcher:
         )
         winutil.click_client(window.hwnd, line.cx, line.cy)
 
-    def _dump_launch_fail(self, window, account: dict | None) -> None:
-        """详情页没找到「启动」时保存现场截图。"""
+    def _dump_launch_fail(
+        self, window, account: dict | None, desktop: bool = False
+    ) -> None:
+        """保存启动失败现场；首页/窗口激活失败用整屏截图。"""
         try:
             out_dir = BASE_DIR / "logs" / "debug" / "launch"
             out_dir.mkdir(parents=True, exist_ok=True)
             stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
-            image = winutil.capture_client(window.hwnd)
-            path = out_dir / f"launch_fail_{stamp}.png"
+            prefix = "wegame_home_fail" if desktop else "launch_fail"
+            if desktop:
+                image = winutil.capture_screen()
+            else:
+                try:
+                    image = winutil.capture_client(window.hwnd)
+                except Exception:
+                    image = winutil.capture_screen()
+            path = out_dir / f"{prefix}_{stamp}.png"
             image.save(path)
-            self.log(f"[launcher] 详情页现场已保存: {path}")
+            label = "WeGame 首页" if desktop else "详情页"
+            self.log(f"[launcher] {label}现场已保存: {path}")
         except Exception as exc:  # 落盘失败不能影响主流程
-            self.log(f"[launcher] 保存详情页现场失败: {exc}")
+            self.log(f"[launcher] 保存启动现场失败: {exc}")
 
     def _ensure_wegame(self) -> winutil.WindowInfo:
         window = self._find_wegame()
@@ -348,6 +468,7 @@ class Launcher:
             time.sleep(2)
 
         if not opened_detail:
+            self._dump_launch_fail(window, account, desktop=True)
             raise LaunchError("WeGame 首页未找到「三角洲行动」")
 
         detail_timeout = self.config["timeouts"]["detail_page"]
@@ -785,9 +906,47 @@ class Launcher:
             f"{'、'.join(seen[:12]) or '无'}）"
         )
 
+    def _dump_game_window_timeout(self) -> None:
+        try:
+            out_dir = BASE_DIR / "logs" / "debug" / "launch"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+            path = out_dir / f"game_window_timeout_{stamp}.png"
+            winutil.capture_screen().save(path)
+            self.log(f"[launcher] 启动超时现场已保存: {path}")
+            wegame = self._find_wegame()
+            if wegame is not None:
+                try:
+                    wegame_path = (
+                        out_dir / f"game_window_timeout_wegame_{stamp}.png"
+                    )
+                    winutil.capture_client(wegame.hwnd).save(wegame_path)
+                    self.log(
+                        f"[launcher] WeGame 现场已保存: {wegame_path}"
+                    )
+                except Exception as exc:
+                    self.log(f"[launcher] 保存 WeGame 现场失败: {exc}")
+            game_hint = str(
+                self.config.get("game_process_hint", "")
+            ).lower()
+            title_hint = self.config.get("game_title_hint", "")
+            for win in winutil.list_windows(include_hidden=True):
+                if (
+                    game_hint
+                    and game_hint in win.exe_path.lower()
+                ) or (title_hint and title_hint in win.title):
+                    self.log(
+                        f"[launcher] 超时窗口: hwnd={win.hwnd} "
+                        f"进程={win.exe_path} 标题={win.title}"
+                    )
+        except Exception as exc:
+            self.log(f"[launcher] 保存启动超时现场失败: {exc}")
+
     def _wait_game_window(self) -> winutil.WindowInfo:
         timeout = self.config["timeouts"]["game_window"]
-        deadline = time.time() + timeout
+        started = time.time()
+        deadline = started + timeout
+        last_log = started
         while time.time() < deadline:
             cancel.check()
             window = self._find_game()
@@ -795,8 +954,17 @@ class Launcher:
                 self.log("[launcher] 游戏窗口已出现")
                 winutil.activate(window.hwnd)
                 return window
+            now = time.time()
+            if now - last_log >= 30:
+                self.log(
+                    f"[launcher] 等待游戏窗口 {int(now - started)} 秒"
+                )
+                last_log = now
             time.sleep(2)
-        raise LaunchError("等待三角洲游戏窗口超时")
+        self._dump_game_window_timeout()
+        raise LaunchError(
+            f"等待三角洲游戏窗口超时（{int(time.time() - started)} 秒）"
+        )
 
     def _is_teqin_page(self, lines, height: float) -> bool:
         hits = 0

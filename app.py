@@ -22,6 +22,7 @@ from launcher import Launcher  # noqa: E402
 from planner import compute_schedule  # noqa: E402
 from reader import Reader, load_config  # noqa: E402
 from scheduler import ScheduleManager  # noqa: E402
+from cancel import RunCancelled  # noqa: E402
 import hotkey  # noqa: E402
 import winutil  # noqa: E402
 
@@ -270,6 +271,32 @@ def main() -> None:
             except Exception as exc:
                 log(f"[app] {label} 失败: {exc}")
                 output.append({"account": label, "error": str(exc)})
+        exchange_accounts = [
+            a for a in accounts if a is not None and launcher.has_exchange(a)
+        ]
+        for account in exchange_accounts:
+            label = account["label"]
+            try:
+                exchange_result = launcher.run_exchange(account)
+                completed_any = True
+                output.append(
+                    {
+                        "account": label,
+                        "phase": "exchange",
+                        "exchange": exchange_result,
+                    }
+                )
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                log(f"[app] {label} 兑换阶段失败: {exc}")
+                output.append(
+                    {
+                        "account": label,
+                        "phase": "exchange",
+                        "error": str(exc),
+                    }
+                )
         if completed_any and config.get("close_wegame_after_run", False):
             try:
                 delay = float(config.get("close_wegame_delay_seconds", 5) or 0)

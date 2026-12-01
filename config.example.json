@@ -60,7 +60,11 @@
       "9x19mm RIP",
       "5.7x28mm R37.F",
       "12 Gauge 8.5毫米鹿弹"
-    ]
+    ],
+    "accounts": {
+      "QQ": true,
+      "WX": true
+    }
   },
   "rule": {
     "group_threshold_minutes": 10,
@@ -70,7 +74,7 @@
     "wegame_window": 120,
     "wegame_home": 60,
     "detail_page": 45,
-    "game_window": 240,
+    "game_window": 480,
     "mode_select": 120,
     "activity": 90,
     "lobby": 90,
@@ -104,6 +108,27 @@
       }
     ]
   },
-  "multi_account_mode": "per_account",
-  "schedule_merge_minutes": 10
+  "quartermaster": {
+    "enabled": true,
+    "accounts": {
+      "QQ": true,
+      "WX": true
+    },
+    "items": [
+      {
+        "department": "医疗部门",
+        "category": "药品",
+        "name": "户外医疗箱",
+        "quantity": null
+      },
+      {
+        "department": "医疗部门",
+        "category": "药品",
+        "name": "DVE止痛片",
+        "quantity": null
+      }
+    ],
+    "max_material_total": null,
+    "restock_buffer_minutes": 5
+  }
 }

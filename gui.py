@@ -133,7 +133,7 @@ class SettingsWindow:
         rules.pack(fill="x", pady=(8, 0))
         row = ttk.Frame(rules)
         row.pack(fill="x")
-        ttk.Label(row, text="分组阈值(分钟)").pack(side="left")
+        ttk.Label(row, text="四工位分组阈值(分钟)").pack(side="left")
         self.threshold_var = tk.StringVar()
         ttk.Entry(row, textvariable=self.threshold_var, width=8).pack(
             side="left", padx=(4, 16)
@@ -198,15 +198,33 @@ class SettingsWindow:
             exchange_row, textvariable=self.exchange_discount_var, width=6
         ).pack(side="left", padx=(4, 0))
 
-        exchange_items_row = ttk.Frame(rules)
-        exchange_items_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(exchange_items_row, text="兑换子弹(用 | 分隔)").pack(
+        exchange_items = ttk.Frame(rules)
+        exchange_items.pack(fill="x", pady=(4, 0))
+        ttk.Label(exchange_items, text="兑换子弹(用 | 分隔)").pack(
             side="left"
         )
         self.exchange_items_var = tk.StringVar()
         ttk.Entry(
-            exchange_items_row, textvariable=self.exchange_items_var
+            exchange_items, textvariable=self.exchange_items_var
         ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        exchange_accounts_row = ttk.Frame(rules)
+        exchange_accounts_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(exchange_accounts_row, text="子弹兑换账号").pack(side="left")
+        self.exchange_account_vars: dict[str, tk.BooleanVar] = {}
+        for account_item in self.config.get("accounts", {}).get("items", []):
+            account_key = str(
+                account_item.get("key") or account_item.get("label") or ""
+            )
+            if not account_key:
+                continue
+            var = tk.BooleanVar(value=True)
+            self.exchange_account_vars[account_key] = var
+            ttk.Checkbutton(
+                exchange_accounts_row,
+                text=str(account_item.get("label") or account_key),
+                variable=var,
+            ).pack(side="left", padx=(8, 0))
 
         accounts_row = ttk.Frame(rules)
         accounts_row.pack(fill="x", pady=(4, 0))
@@ -228,6 +246,58 @@ class SettingsWindow:
                 variable=var,
             ).pack(side="left", padx=(8, 0))
 
+        qm = ttk.LabelFrame(
+            main, text="军需处兑换（独立阶段：子弹兑换之后）", padding=8
+        )
+        qm.pack(fill="x", pady=(8, 0))
+        qm_top = ttk.Frame(qm)
+        qm_top.pack(fill="x")
+        self.quartermaster_enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            qm_top,
+            text="制造完成后兑换军需处",
+            variable=self.quartermaster_enabled_var,
+        ).pack(side="left")
+        ttk.Label(qm_top, text="兑换账号").pack(side="left", padx=(16, 0))
+        self.quartermaster_account_vars: dict[str, tk.BooleanVar] = {}
+        for account_item in self.config.get("accounts", {}).get("items", []):
+            account_key = str(
+                account_item.get("key") or account_item.get("label") or ""
+            )
+            if not account_key:
+                continue
+            var = tk.BooleanVar(value=True)
+            self.quartermaster_account_vars[account_key] = var
+            ttk.Checkbutton(
+                qm_top,
+                text=str(account_item.get("label") or account_key),
+                variable=var,
+            ).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            qm,
+            text="物品（部门|分类|物品|max，多条用 ; 分隔；max=买满限购）",
+        ).pack(anchor="w", pady=(6, 2))
+        self.quartermaster_items_var = tk.StringVar()
+        ttk.Entry(
+            qm, textvariable=self.quartermaster_items_var
+        ).pack(fill="x")
+        qm_bottom = ttk.Frame(qm)
+        qm_bottom.pack(fill="x", pady=(4, 0))
+        ttk.Label(qm_bottom, text="材料总价上限(留空=不限)").pack(side="left")
+        self.quartermaster_max_total_var = tk.StringVar()
+        ttk.Entry(
+            qm_bottom, textvariable=self.quartermaster_max_total_var, width=12
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(qm_bottom, text="补货后重试(分钟)").pack(
+            side="left", padx=(16, 0)
+        )
+        self.quartermaster_restock_buffer_var = tk.StringVar(value="5")
+        ttk.Entry(
+            qm_bottom,
+            textvariable=self.quartermaster_restock_buffer_var,
+            width=6,
+        ).pack(side="left", padx=(4, 0))
+
         sched = ttk.LabelFrame(main, text="下次自动启动", padding=8)
         sched.pack(fill="x", pady=(8, 0))
         self.schedule_label = ttk.Label(sched, text="暂无", justify="left")
@@ -237,23 +307,11 @@ class SettingsWindow:
         ttk.Button(buttons, text="立即读取倒计时", command=self._read_now).pack(
             side="left"
         )
-        self.run_mode_var = tk.StringVar(value="各排各的")
-        ttk.Combobox(
-            buttons,
-            textvariable=self.run_mode_var,
-            values=["各排各的", "两个都跑"],
-            width=9,
-            state="readonly",
-        ).pack(side="left", padx=(0, 4))
         ttk.Button(buttons, text="立即执行", command=self._run_selected).pack(
             side="left", padx=6
         )
-        ttk.Label(buttons, text="合并窗口(分钟)").pack(
+        ttk.Label(buttons, text="QQ/微信独立排程").pack(
             side="left", padx=(8, 0)
-        )
-        self.merge_var = tk.StringVar(value="10")
-        ttk.Entry(buttons, textvariable=self.merge_var, width=5).pack(
-            side="left", padx=(4, 0)
         )
         ttk.Button(
             buttons, text="暂停/恢复自动启动", command=self._toggle_pause
@@ -261,6 +319,19 @@ class SettingsWindow:
         ttk.Button(buttons, text="环境检查", command=self._env_check).pack(
             side="left", padx=(6, 0)
         )
+        manual = ttk.Frame(sched)
+        manual.pack(fill="x", pady=(4, 0))
+        ttk.Label(manual, text="单独执行").pack(side="left")
+        ttk.Button(
+            manual,
+            text="仅执行兑换（子弹+军需处）",
+            command=self._run_exchange_only,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            manual,
+            text="只执行制造领取",
+            command=self._run_craft_only,
+        ).pack(side="left", padx=(6, 0))
 
         today_frame = ttk.LabelFrame(main, text="今日兑换（交易行）", padding=8)
         today_frame.pack(fill="x", pady=(8, 0))
@@ -334,18 +405,58 @@ class SettingsWindow:
         )
         self.prevent_sleep_var.set(bool(self.config.get("prevent_sleep", True)))
         self.catch_up_var.set(str(self.config.get("catch_up_hours", 24)))
-        self.run_mode_var.set(
-            "各排各的"
-            if self.config.get("multi_account_mode", "per_account") == "per_account"
-            else "两个都跑"
-        )
-        self.merge_var.set(str(self.config.get("schedule_merge_minutes", 10)))
         exchange = self.config.get("exchange", {})
         self.exchange_enabled_var.set(bool(exchange.get("enabled", True)))
         self.exchange_discount_var.set(
             str(exchange.get("min_discount_percent", 20))
         )
         self.exchange_items_var.set(" | ".join(exchange.get("items", [])))
+        exchange_accounts = exchange.get("accounts") or {}
+        for key, var in self.exchange_account_vars.items():
+            var.set(bool(exchange_accounts.get(key, True)))
+        quartermaster = self.config.get("quartermaster", {})
+        self.quartermaster_enabled_var.set(
+            bool(quartermaster.get("enabled", False))
+        )
+        quartermaster_accounts = quartermaster.get("accounts") or {}
+        for key, var in self.quartermaster_account_vars.items():
+            var.set(bool(quartermaster_accounts.get(key, True)))
+        qm_items = quartermaster.get("items") or [
+            {
+                "department": "医疗部门",
+                "category": "药品",
+                "name": "户外医疗箱",
+                "quantity": None,
+            },
+            {
+                "department": "医疗部门",
+                "category": "药品",
+                "name": "DVE止痛片",
+                "quantity": None,
+            },
+        ]
+        qm_parts = []
+        for item in qm_items:
+            quantity = item.get("quantity")
+            qty = "max" if quantity in (None, "") else str(quantity)
+            qm_parts.append(
+                "|".join(
+                    [
+                        str(item.get("department") or ""),
+                        str(item.get("category") or ""),
+                        str(item.get("name") or ""),
+                        qty,
+                    ]
+                )
+            )
+        self.quartermaster_items_var.set(";".join(qm_parts))
+        qm_limit = quartermaster.get("max_material_total")
+        self.quartermaster_max_total_var.set(
+            "" if qm_limit is None else str(qm_limit)
+        )
+        self.quartermaster_restock_buffer_var.set(
+            str(quartermaster.get("restock_buffer_minutes", 5))
+        )
         for account_item in self.config.get("accounts", {}).get("items", []):
             account_key = str(account_item.get("key") or "")
             if account_key in self.account_vars:
@@ -378,13 +489,46 @@ class SettingsWindow:
             close_wegame_delay = float(
                 self.close_wegame_delay_var.get().strip() or "0"
             )
+            qm_limit_text = self.quartermaster_max_total_var.get().strip()
+            qm_limit = int(qm_limit_text) if qm_limit_text else None
+            qm_restock_buffer = int(
+                self.quartermaster_restock_buffer_var.get().strip() or "0"
+            )
+            if qm_restock_buffer < 0:
+                raise ValueError
+            qm_items = []
+            for part in self.quartermaster_items_var.get().split(";"):
+                part = part.strip()
+                if not part:
+                    continue
+                pieces = [piece.strip() for piece in part.split("|")]
+                if len(pieces) != 4:
+                    raise ValueError
+                department, category, name, quantity_text = pieces
+                if not name:
+                    raise ValueError
+                if quantity_text.lower() in ("", "max", "满", "限购"):
+                    quantity = None
+                else:
+                    quantity = int(quantity_text)
+                    if quantity <= 0:
+                        raise ValueError
+                qm_items.append(
+                    {
+                        "department": department,
+                        "category": category,
+                        "name": name,
+                        "quantity": quantity,
+                    }
+                )
             if close_wegame_delay < 0:
                 raise ValueError
         except ValueError:
             messagebox.showerror(
                 "配置错误",
                 "阈值 / 缓冲 / 上限 / 补跑窗口 / 折扣 / 关闭延迟必须是数字，"
-                "且关闭延迟不能为负",
+                "且关闭延迟不能为负；军需处物品格式为 "
+                "部门|分类|物品|数量（多条用 ; 分隔，数量可写 max）",
             )
             return
 
@@ -419,6 +563,23 @@ class SettingsWindow:
             for part in self.exchange_items_var.get().split("|")
             if part.strip()
         ]
+        self.config["exchange"]["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.exchange_account_vars.items()
+        }
+        self.config.setdefault("quartermaster", {})
+        self.config["quartermaster"]["enabled"] = bool(
+            self.quartermaster_enabled_var.get()
+        )
+        self.config["quartermaster"]["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.quartermaster_account_vars.items()
+        }
+        self.config["quartermaster"]["items"] = qm_items
+        self.config["quartermaster"]["max_material_total"] = qm_limit
+        self.config["quartermaster"]["restock_buffer_minutes"] = (
+            qm_restock_buffer
+        )
         import winutil
 
         winutil.set_system_awake(bool(self.prevent_sleep_var.get()))
@@ -583,22 +744,10 @@ class SettingsWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def _run_selected(self) -> None:
-        mode = (
-            "per_account"
-            if self.run_mode_var.get() == "各排各的"
-            else "both"
-        )
-        try:
-            merge_minutes = float(self.merge_var.get().strip() or "0")
-        except ValueError:
-            messagebox.showerror("配置错误", "合并窗口必须是数字")
-            return
-        self.config["multi_account_mode"] = mode
-        self.config["schedule_merge_minutes"] = merge_minutes
-        self.schedule.mode = mode
-        self._run_mode(mode)
+        self.schedule.mode = "per_account"
+        self._run_mode()
 
-    def _run_mode(self, mode: str) -> None:
+    def _run_mode(self) -> None:
         keys = None
         if self.account_vars:
             keys = [
@@ -615,10 +764,97 @@ class SettingsWindow:
                     account_item["enabled"] = bool(
                         self.account_vars[account_key].get()
                     )
-        self.schedule.trigger_now("界面手动", mode=mode, account_keys=keys)
-        label = "各排各的" if mode == "per_account" else "两个都跑"
+        self.schedule.trigger_now(
+            "界面手动", mode="per_account", account_keys=keys
+        )
         self._set_status(
-            f"已开始完整流程（{label}），完成后排程会自动刷新"
+            "已开始完整流程（QQ/微信独立排程），完成后排程会自动刷新"
+        )
+
+    def _sync_enabled_accounts(self) -> list[str]:
+        keys = [
+            key for key, var in self.account_vars.items() if var.get()
+        ]
+        for account_item in self.config.get("accounts", {}).get("items", []):
+            account_key = str(account_item.get("key") or "")
+            if account_key in self.account_vars:
+                account_item["enabled"] = bool(
+                    self.account_vars[account_key].get()
+                )
+        return keys
+
+    def _run_exchange_only(self) -> None:
+        exchange = self.config.setdefault("exchange", {})
+        exchange["enabled"] = bool(self.exchange_enabled_var.get())
+        exchange["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.exchange_account_vars.items()
+        }
+        quartermaster = self.config.setdefault("quartermaster", {})
+        quartermaster["enabled"] = bool(
+            self.quartermaster_enabled_var.get()
+        )
+        quartermaster["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.quartermaster_account_vars.items()
+        }
+        if not exchange["enabled"] and not quartermaster["enabled"]:
+            messagebox.showerror(
+                "未启用兑换",
+                "请先勾选「先交易行兑换子弹」或「制造完成后兑换军需处」",
+            )
+            return
+        enabled_keys = set(self._sync_enabled_accounts())
+        if self.account_vars and not enabled_keys:
+            messagebox.showerror(
+                "账号未选择", "至少勾选一个执行账号（QQ 或 微信）"
+            )
+            return
+        keys: set[str] = set()
+        if exchange["enabled"]:
+            keys.update(
+                key
+                for key, var in self.exchange_account_vars.items()
+                if var.get()
+            )
+        if quartermaster["enabled"]:
+            keys.update(
+                key
+                for key, var in self.quartermaster_account_vars.items()
+                if var.get()
+            )
+        keys &= enabled_keys
+        if not keys:
+            messagebox.showerror(
+                "账号未选择",
+                "至少勾选一个已启用的子弹兑换或军需处账号",
+            )
+            return
+        self.schedule.trigger_now(
+            "界面仅兑换",
+            mode=self.schedule.mode,
+            account_keys=sorted(keys),
+            phase="exchange",
+        )
+        self._set_status(
+            "已开始仅执行兑换（启动/切换 → 子弹 → 军需处 → 退出）"
+        )
+
+    def _run_craft_only(self) -> None:
+        keys = self._sync_enabled_accounts()
+        if self.account_vars and not keys:
+            messagebox.showerror(
+                "账号未选择", "至少勾选一个账号（QQ 或 微信）"
+            )
+            return
+        self.schedule.trigger_now(
+            "界面制造领取",
+            mode=self.schedule.mode,
+            account_keys=keys if self.account_vars else None,
+            phase="craft",
+        )
+        self._set_status(
+            "已开始只执行制造领取（启动/切换 → 制作/领取 → 退出）"
         )
 
     def _env_check(self) -> None:

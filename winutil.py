@@ -216,6 +216,14 @@ def capture_client(hwnd: int) -> Image.Image:
     return Image.frombytes("RGB", shot.size, shot.rgb)
 
 
+def capture_screen() -> Image.Image:
+    import mss
+
+    with mss.mss() as sct:
+        shot = sct.grab(sct.monitors[0])
+    return Image.frombytes("RGB", shot.size, shot.rgb)
+
+
 def _send_inputs(*inputs: INPUT) -> None:
     cancel.check()
     array = (INPUT * len(inputs))(*inputs)
