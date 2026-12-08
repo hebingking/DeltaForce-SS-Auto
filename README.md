@@ -2,10 +2,10 @@
 
 > GitHub 仓库：DeltaForce-SS-Auto；本地可执行文件和计划任务仍为 `orc-sjz`。
 
-Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进入大厅/特勤处，读取四个工位的生产倒计时，按完成时间安排下一轮；同时支持 QQ/微信双账号、交易行子弹兑换、领取与制作、F12 取消、托盘常驻和无人值守。
+Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进入大厅/特勤处，读取四个工位的生产倒计时，按完成时间安排下一轮；同时支持 QQ/微信及多个 QQ 账号、WeGame 切换用户、交易行子弹兑换、领取与制作、F12 取消、托盘常驻和无人值守。
 
-> 当前版本：**v0.07**  
-> Release：https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.07  
+> 当前版本：**v0.08**  
+> Release：https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.08  
 > 源码：https://github.com/hebingking/DeltaForce-SS-Auto
 
 > 本项目是个人使用的桌面自动化工具，不提供游戏修改、注入或破解功能。使用前请阅读文末免责声明。
@@ -15,13 +15,13 @@ Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进�
 ## 功能
 
 - **完整启动链路**：启动 WeGame、打开三角洲行动详情页、点击启动、进入烽火地带/大厅、打开特勤处。进入游戏后若出现全屏活动页，会自动识别底部中央的「⎵ 继续」提示并先按空格，再继续 Tab/大厅流程（不依赖会变化的活动名称）
-- **双账号**：QQ / 微信顺序切换，通过账号按钮 OCR 定位，不依赖固定坐标；进入游戏后读取 UID 校验，防止用错账号执行
+- **多账号**：QQ / 微信以及多个 QQ 账号独立排程；支持启动旁游戏内账号选择，也支持头像 →「切换用户」→ 登录另一个 QQ。账号密码可在界面用 Windows DPAPI 加密保存在本机；首次登录未记住密码时自动填写并勾选「记住密码」。进入游戏后读取 UID 校验，防止用错账号执行
 - **倒计时读取**：读取技术中心、工作台、制药台、防具台四个工位的剩余时间
-- **自动排程**：按四工位分组阈值计算下一次启动时间；QQ/微信独立排程，支持补跑、锁屏重试
+- **自动排程**：按四工位分组阈值计算下一次启动时间；各账号独立排程，支持补跑、锁屏重试
 - **领取与制作**：领取已完成奖励，按配置制作物品；可设置一键补齐总价上限（**先跑领取/制作，再决定要不要进交易行**）；制作面板未出现或购买后没出「生产」会自动保存现场并重试，单个工位最多 2 次
-- **交易行兑换**：搜索子弹、识别兑换按钮状态和折扣；**红色涨价直接跳过，绿色降价才比较折扣阈值**；低于阈值/置灰/当日已完成时跳过；支持军需处兑换、一键补齐和确认。缺材料时自动购买「一键补齐清单」（不设材料总价上限，仍由折扣阈值决定是否兑换）；当日子弹已全部兑换/置灰时**直接跳过，不进交易行**；兑换结束后会退出物品详情页并返回特勤处，超时会保存兑换现场截图
-- **军需处兑换**：独立的部门/分类/物品配置；材料不足时一键补齐后第二次点击兑换，售罄/完成页读取补货倒计时并在缓冲后单独重试
-- **手动阶段**：除「立即执行」完整流程外，可只执行子弹+军需处兑换，或只执行制造领取
+- **交易行兑换**：搜索子弹、识别兑换按钮状态和折扣；**红色涨价直接跳过，绿色降价才比较折扣阈值**；低于阈值/置灰/当日已完成时跳过；支持军需处兑换、一键补齐和确认。缺材料时自动购买「一键补齐清单」（不设材料总价上限，仍由折扣阈值决定是否兑换）；当日子弹已全部兑换/置灰时**直接跳过，不进交易行**；兑换结束后会退出物品详情页并返回特勤处。若后退/ESC 把页面退回大厅/主页，会保存现场截图、重新 OCR 定位特勤处和交易行入口，并重试最多 2 次；若弹窗折扣/涨跌区未渲染完，会重试快照并用全量 OCR 再读，仍失败保存现场截图；都失败才按失败处理
+- **军需处兑换**：独立的部门/分类/物品配置；材料不足时一键补齐后第二次点击兑换，售罄/完成页读取补货倒计时并在缓冲后单独重试。关闭军需处或取消账号勾选后，残留的补货排程会自动清除，不会再上号执行
+- **手动阶段**：除「立即执行」完整流程外，可只执行子弹+军需处兑换；只执行制造领取会在领取/制作后读取倒计时并刷新排程
 - **F12 取消**：流程运行中按 F12 不再发送后续点击/按键，当前流程在下一个检查点退出
 - **结束关闭 WeGame**：可选；结束后延迟 N 秒正常关闭 WeGame 窗口，具体是否最小化到托盘由 WeGame 自身设置决定
 - **托盘 / 配置界面**：读取、立即执行、取消、暂停/恢复、查看下次时间、打开日志、环境检查
@@ -41,18 +41,18 @@ Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进�
 
 ## 下载与安装（exe）
 
-1. 从 [v0.07 Release](https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.07) 下载 `orc-sjz.exe`
+1. 从 [v0.08 Release](https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.08) 下载 `orc-sjz.exe`
 2. 将仓库里的 [`config.example.json`](config.example.json) 复制为同目录的 `config.json`
 3. 打开 `config.json`，至少确认：
    - `wegeame_exe`：你的 WeGame 安装路径
    - `game_process_hint` / `game_title_hint`
-   - `accounts.items` 里各账号在 WeGame 账号选择器中显示的名称/号码
 4. 右键 `orc-sjz.exe` → 以管理员身份运行
 5. 首次运行可能触发 SmartScreen（exe 未签名）：更多信息 → 仍要运行
+6. 在主界面点「账号管理…」添加账号：显示名、平台、WeGame QQ、密码、匹配文本、切换方式；保存后立即生效
 
 运行后程序在托盘常驻，主界面可保存配置、立即执行、取消当前流程和查看日志。
 
-> Release 里的 `orc-sjz.exe` 为 v0.07 构建，SHA-256：`fd426ee13b4d3ee0fcc141241229845eabadde47b4e28aa38e6e7fce10073162`。
+> Release 里的 `orc-sjz.exe` 为 v0.08 构建，SHA-256：`f9585e13e60c4e0edfe02761e775e360d60c84828230f8364a27ac92cc429028`。
 
 ---
 
@@ -93,18 +93,37 @@ python app.py
 | `prevent_sleep` | 程序运行期间阻止 Windows 系统睡眠 |
 | `catch_up_hours` | 错过的计划点在多少小时内补跑，默认 24 |
 | `lock_retry_minutes` / `lock_retry_max` | 锁屏时重试间隔和次数，默认 5 分钟 × 24 次 |
-| `accounts.items[]` | 账号列表：`key`、`label`、`matches`、`uid`、`enabled` |
+| `accounts.items[]` | 账号列表：`key`、`label`、`platform`（qq/wechat）、`wegame_account`、`switch`（game/wegame/auto）、`matches`、`uid`、`enabled`。密码不在此文件，见下文 |
 | `exchange.enabled` / `min_discount_percent` / `items` | 交易行兑换开关、最低折扣和子弹列表 |
 | `craft.enabled` / `max_purchase_total` / `items` | 领取制作开关、一键补齐总价上限、物品配置 |
-| `rule.group_threshold_minutes` / `buffer_seconds` | 同一账号四个工位的分组阈值和启动缓冲；QQ/微信不跨账号合并 |
-| `ocr` / `timeouts` / `poll` / `notify` | OCR 后端、各阶段超时、轮询间隔、提示音 |
+| `rule.group_threshold_minutes` / `buffer_seconds` | 同一账号四个工位的分组阈值和启动缓冲；账号之间不跨账号合并 |
+| `ocr` / `timeouts` / `poll` / `notify` | OCR 后端、各阶段超时、轮询间隔、提示音；`timeouts.wegame_login` 为切号后登录超时，默认 90 秒 |
 | `ocr.max_dimension` / `native_upscale` | 精细识别（读取工位倒计时）用的尺寸上限和放大倍数 |
 | `ocr.fast_max_dimension` / `fast_upscale` | 交易行兑换高频轮询用的尺寸上限和放大倍数；默认 3000 / 1.0（即不缩放），调小更快、调大更准 |
 | `ocr.fast_det_limit` | 快读引擎的检测长边上限，默认 1152。只影响兑换轮询，**不影响工位倒计时识别精度** |
 
-### 账号匹配与 UID
+### 账号匹配、多 QQ 与 UID
 
-`accounts.items[].matches` 填 WeGame 账号选择器里显示的名称或号码，例如 `["QQ", "123456789"]`、`["微信", "昵称"]`。  
+`accounts.items[].matches` 填启动旁账号选择器里显示的名称或号码，例如 `["QQ", "123456789"]`、`["微信", "昵称"]`。
+
+**多个 QQ 账号**在主界面「账号管理…」里添加：
+
+- 平台选 QQ，WeGame QQ 填登录页里的 QQ 号
+- 切换方式：
+  - `游戏内选择`：只点启动旁的账号按钮（原来的 QQ/微信方式）
+  - `WeGame 切换用户`：头像 →「切换用户」→ 登录目标 QQ，适合不同 QQ 各自绑定游戏角色
+  - `自动`：先试游戏内选择，找不到再切 WeGame
+- 新 QQ 不在 WeGame 登录页下拉时，程序会点账号输入框直接输入 QQ 号
+- 保存后立即热生效；新账号的定时排程在它第一次成功读取倒计时后生成
+
+**密码**：
+
+- 在账号管理里填写并勾选「保存密码」；使用 Windows DPAPI 加密保存在本机 `accounts_secret.json`，不写入 `config.json`、日志、历史或分享包
+- 登录页密码框已有圆点（WeGame 已记住）时程序不覆盖；显示「请输入密码」时才填本地密码，并自动勾选「记住密码」
+- 不勾「自动登录」；密码错误、验证码、账号不存在会停止该账号并通知，不自动重试
+- 换 Windows 用户或换电脑后加密密码无法解密，需要重填
+- 同一 WeGame 账号的后续阶段用 `wegame_session.json` 跳过重复退出登录；WeGame 重启或账号不符时才重新切
+
 首次成功进入游戏后程序会读取并记录该账号的 UID 到 `accounts_state.json`（本机文件，不要提交），之后自动校验，避免切换失败时用错账号。
 
 ---
@@ -114,6 +133,7 @@ python app.py
 ### 主界面
 
 - **保存配置 / 重新加载 / 打开配置文件**：修改后保存生效
+- **账号管理…**：新增/编辑/删除/排序账号，填写 WeGame QQ 和密码；保存后立即热生效
 - **立即读取倒计时**：游戏已在特勤处时直接读取
 - **立即执行**：按选择的账号跑完整流程
 - **取消当前运行(F12)**：只取消当前流程，程序继续留在托盘
@@ -132,7 +152,7 @@ python app.py
 
 ### 排程规则
 
-- QQ/微信始终**独立排程，不跨账号合并**；即使时间相同也分别启动、分别跑。
+- 所有账号始终**独立排程，不跨账号合并**；即使时间相同也分别启动、分别跑。
 - 同一账号的四个工位按「四工位分组阈值」合并：阈值内到期的工位共用一次启动。
 - 启动时间冲突时，后到的任务会排队。
 
@@ -182,7 +202,7 @@ orc-sjz/
   scheduler.py           排程、合并、补跑、锁屏重试
   exchange.py            交易行兑换
   workshop.py            领取与制作
-  accounts.py            账号匹配与 UID 学习
+  accounts.py            账号匹配、UID 学习、DPAPI 密码存储
   planner.py             倒计时→下次启动时间
   winutil.py             Win32 输入/窗口/截图
   ocr_backend.py         RapidOCR / Windows OCR
@@ -208,7 +228,15 @@ orc-sjz/
 确认 `wegeame_exe`、`wegeame_process_hint`、`game_process_hint` 正确；可在界面里用自动获取或手动填写。
 
 **账号切换失败 / UID 不匹配**  
-检查 `accounts.items[].matches` 是否包含 WeGame 账号选择器中实际显示的名称或号码；删除 `accounts_state.json` 中对应 UID 可重新学习。程序在 UID 不匹配时会退出游戏，不会继续操作错误账号。
+- 游戏内选择：检查 `accounts.items[].matches` 是否包含启动旁账号选择器中实际显示的名称或号码。
+- WeGame 切换：确认账号管理里的 WeGame QQ 号与登录页一致；首次登录没有记住密码时，在账号管理里填写密码并勾选「保存密码」。
+- 删除 `accounts_state.json` 中对应 UID 可重新学习。程序在 UID 不匹配时会退出游戏，不会继续操作错误账号。
+
+**WeGame 登录提示密码错误 / 需要验证码**  
+程序会停下并保存 `logs/debug/account/` 截图，不自动重试。请在账号管理更新密码，或手动登录一次该 QQ 并勾选「记住密码」；验证码/短信验证需要人工完成后才能继续无人值守。
+
+**切换用户后游戏账号不对**  
+确认该 WeGame QQ 绑定的就是目标游戏角色；首次运行先只勾选该账号「立即执行」，日志会记录学到的 UID。如果不对，删除 `accounts_state.json` 里对应条目，修正登录 QQ 后重试。
 
 **兑换按钮是灰色**  
 表示已兑换或暂不可用，程序会跳过并记录；当日已完成的物品后续会直接跳过。
@@ -235,8 +263,10 @@ exe 未签名，点「更多信息 → 仍要运行」；运行需要管理员�
 
 ## 隐私说明
 
-公开仓库不包含真实 `config.json`、`accounts_state.json`（UID）、`exchange_history.json`、`state.json`、日志或本机截图。  
-这些文件已在 `.gitignore` 中排除；请勿把它们提交到公开仓库。程序不保存 WeGame 密码，自动登录需由你自行在 Windows 中配置。
+公开仓库不包含真实 `config.json`、`accounts_state.json`（UID）、`accounts_secret.json`（加密密码）、`wegame_session.json`、`exchange_history.json`、`state.json`、日志或本机截图。  
+这些文件已在 `.gitignore` 中排除；请勿把它们提交到公开仓库或打进分享包。
+
+账号管理里填写的 WeGame 密码使用 Windows DPAPI 加密后保存在本机 `accounts_secret.json`，只能由同一 Windows 用户解密；不写入 `config.json`，不进入日志、历史或分享包。Windows 自动登录密码仍由你自行配置，程序不保存。
 
 ---
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import copy
 import ctypes
 import json
+import re
 import threading
 import tkinter as tk
 from datetime import date, datetime
@@ -11,7 +13,13 @@ from tkinter import filedialog, messagebox, ttk
 from apscheduler.schedulers.base import STATE_PAUSED
 
 import autodetect
-from accounts import get_accounts
+from accounts import (
+    AccountStore,
+    SecretStore,
+    SecretStoreError,
+    get_accounts,
+    normalize_account_item,
+)
 from exchange import format_accounts_history
 from planner import compute_schedule
 
@@ -36,6 +44,7 @@ class SettingsWindow:
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self._build()
         self._load_fields()
+        self._rebuild_account_choices()
         self._refresh_schedule()
         self._refresh_exchange_status()
         self._refresh_log()
@@ -211,40 +220,23 @@ class SettingsWindow:
         exchange_accounts_row = ttk.Frame(rules)
         exchange_accounts_row.pack(fill="x", pady=(4, 0))
         ttk.Label(exchange_accounts_row, text="子弹兑换账号").pack(side="left")
+        self.exchange_accounts_choices = ttk.Frame(exchange_accounts_row)
+        self.exchange_accounts_choices.pack(
+            side="left", fill="x", expand=True
+        )
         self.exchange_account_vars: dict[str, tk.BooleanVar] = {}
-        for account_item in self.config.get("accounts", {}).get("items", []):
-            account_key = str(
-                account_item.get("key") or account_item.get("label") or ""
-            )
-            if not account_key:
-                continue
-            var = tk.BooleanVar(value=True)
-            self.exchange_account_vars[account_key] = var
-            ttk.Checkbutton(
-                exchange_accounts_row,
-                text=str(account_item.get("label") or account_key),
-                variable=var,
-            ).pack(side="left", padx=(8, 0))
 
         accounts_row = ttk.Frame(rules)
         accounts_row.pack(fill="x", pady=(4, 0))
         ttk.Label(accounts_row, text="执行账号（至少选一个）").pack(side="left")
+        self.accounts_choices = ttk.Frame(accounts_row)
+        self.accounts_choices.pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            accounts_row,
+            text="账号管理…",
+            command=self._open_account_manager,
+        ).pack(side="right")
         self.account_vars: dict[str, tk.BooleanVar] = {}
-        for account_item in self.config.get("accounts", {}).get("items", []):
-            account_key = str(
-                account_item.get("key") or account_item.get("label") or ""
-            )
-            if not account_key:
-                continue
-            var = tk.BooleanVar(
-                value=bool(account_item.get("enabled", True))
-            )
-            self.account_vars[account_key] = var
-            ttk.Checkbutton(
-                accounts_row,
-                text=str(account_item.get("label") or account_key),
-                variable=var,
-            ).pack(side="left", padx=(8, 0))
 
         qm = ttk.LabelFrame(
             main, text="军需处兑换（独立阶段：子弹兑换之后）", padding=8
@@ -259,20 +251,9 @@ class SettingsWindow:
             variable=self.quartermaster_enabled_var,
         ).pack(side="left")
         ttk.Label(qm_top, text="兑换账号").pack(side="left", padx=(16, 0))
+        self.qm_accounts_choices = ttk.Frame(qm_top)
+        self.qm_accounts_choices.pack(side="left", fill="x", expand=True)
         self.quartermaster_account_vars: dict[str, tk.BooleanVar] = {}
-        for account_item in self.config.get("accounts", {}).get("items", []):
-            account_key = str(
-                account_item.get("key") or account_item.get("label") or ""
-            )
-            if not account_key:
-                continue
-            var = tk.BooleanVar(value=True)
-            self.quartermaster_account_vars[account_key] = var
-            ttk.Checkbutton(
-                qm_top,
-                text=str(account_item.get("label") or account_key),
-                variable=var,
-            ).pack(side="left", padx=(8, 0))
         ttk.Label(
             qm,
             text="物品（部门|分类|物品|max，多条用 ; 分隔；max=买满限购）",
@@ -468,6 +449,89 @@ class SettingsWindow:
             if station in self.item_vars:
                 self.item_vars[station].set(item.get("name", ""))
 
+    # ---------- account choices ----------
+    def _account_choice_items(self) -> list[dict]:
+        return [
+            item
+            for item in self.config.get("accounts", {}).get("items", [])
+            if isinstance(item, dict) and str(item.get("key") or "").strip()
+        ]
+
+    @staticmethod
+    def _clear_frame(frame) -> None:
+        for child in frame.winfo_children():
+            child.destroy()
+
+    def _rebuild_account_choices(self) -> None:
+        items = self._account_choice_items()
+        self._clear_frame(self.accounts_choices)
+        self._clear_frame(self.exchange_accounts_choices)
+        self._clear_frame(self.qm_accounts_choices)
+        self.account_vars.clear()
+        self.exchange_account_vars.clear()
+        self.quartermaster_account_vars.clear()
+        exchange_cfg = (self.config.get("exchange") or {}).get("accounts") or {}
+        qm_cfg = (self.config.get("quartermaster") or {}).get("accounts") or {}
+        for item in items:
+            key = str(item.get("key") or "")
+            label = str(item.get("label") or key)
+            account_var = tk.BooleanVar(
+                value=bool(item.get("enabled", True))
+            )
+            self.account_vars[key] = account_var
+            ttk.Checkbutton(
+                self.accounts_choices,
+                text=label,
+                variable=account_var,
+            ).pack(side="left", padx=(8, 0))
+            exchange_var = tk.BooleanVar(
+                value=bool(exchange_cfg.get(key, True))
+            )
+            self.exchange_account_vars[key] = exchange_var
+            ttk.Checkbutton(
+                self.exchange_accounts_choices,
+                text=label,
+                variable=exchange_var,
+            ).pack(side="left", padx=(8, 0))
+            qm_var = tk.BooleanVar(value=bool(qm_cfg.get(key, True)))
+            self.quartermaster_account_vars[key] = qm_var
+            ttk.Checkbutton(
+                self.qm_accounts_choices,
+                text=label,
+                variable=qm_var,
+            ).pack(side="left", padx=(8, 0))
+        if not items:
+            for frame in (
+                self.accounts_choices,
+                self.exchange_accounts_choices,
+                self.qm_accounts_choices,
+            ):
+                ttk.Label(frame, text="（暂无账号）").pack(side="left", padx=(8, 0))
+
+    def _sync_account_sections(self) -> None:
+        self._sync_enabled_accounts()
+        exchange = self.config.setdefault("exchange", {})
+        exchange["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.exchange_account_vars.items()
+        }
+        quartermaster = self.config.setdefault("quartermaster", {})
+        quartermaster["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.quartermaster_account_vars.items()
+        }
+
+    def _open_account_manager(self) -> None:
+        if self.schedule.is_busy():
+            messagebox.showwarning(
+                "账号管理",
+                "当前有流程正在运行，请结束后再修改账号",
+                parent=self.root,
+            )
+            return
+        self._sync_account_sections()
+        AccountManager(self)
+
     def _save(self) -> None:
         chosen_accounts = [
             key for key, var in self.account_vars.items() if var.get()
@@ -598,6 +662,7 @@ class SettingsWindow:
             temp.replace(path)
             self.logger("[gui] 配置已保存")
             self._set_status("配置已保存")
+            self.schedule.reload_accounts()
         except OSError as exc:
             messagebox.showerror("保存失败", str(exc))
 
@@ -612,6 +677,9 @@ class SettingsWindow:
         self.config.clear()
         self.config.update(data)
         self._load_fields()
+        self._rebuild_account_choices()
+        self.schedule.reload_accounts()
+        self._refresh_exchange_status()
         self._set_status("配置已重新加载")
 
     def _open_config(self) -> None:
@@ -830,6 +898,7 @@ class SettingsWindow:
                 "至少勾选一个已启用的子弹兑换或军需处账号",
             )
             return
+        self.schedule.reload_accounts()
         self.schedule.trigger_now(
             "界面仅兑换",
             mode=self.schedule.mode,
@@ -854,7 +923,7 @@ class SettingsWindow:
             phase="craft",
         )
         self._set_status(
-            "已开始只执行制造领取（启动/切换 → 制作/领取 → 退出）"
+            "已开始只执行制造领取（启动/切换 → 制作/领取 → 读取倒计时 → 刷新排程 → 退出）"
         )
 
     def _env_check(self) -> None:
@@ -979,3 +1048,698 @@ class SettingsWindow:
 
     def close_for_exit(self) -> None:
         self.root.destroy()
+
+
+class AccountManager:
+    PLATFORM_CHOICES = (("QQ", "qq"), ("微信", "wechat"))
+    SWITCH_CHOICES = (
+        ("游戏内选择", "game"),
+        ("自动（先游戏内，失败切 WeGame）", "auto"),
+        ("WeGame 切换用户", "wegame"),
+    )
+
+    def __init__(self, window: SettingsWindow):
+        self.window = window
+        self.config = window.config
+        self.base_dir = window.base_dir
+        self.secret = SecretStore(self.base_dir)
+        self.account_store = AccountStore(self.base_dir)
+        self.items = copy.deepcopy(
+            self.config.get("accounts", {}).get("items", [])
+        )
+        self.items = [
+            normalize_account_item(item)
+            for item in self.items
+            if isinstance(item, dict)
+        ]
+        self.original_keys = {
+            str(item.get("key") or "") for item in self.items
+        }
+        self.deleted_keys: set[str] = set()
+        self.pending_secrets: dict[str, str | None] = {}
+        self.current_key: str | None = None
+        self.form_snapshot: tuple | None = None
+
+        self.top = tk.Toplevel(window.root)
+        self.top.title("账号管理")
+        self.top.geometry("820x650")
+        self.top.minsize(760, 600)
+        self.top.transient(window.root)
+        self.top.grab_set()
+        self.top.protocol("WM_DELETE_WINDOW", self._close)
+        self._build()
+        self._refresh_tree()
+        if self.items:
+            first = str(self.items[0].get("key") or "")
+            if first:
+                self._select_key(first)
+        else:
+            self._new_account()
+
+    def _build(self) -> None:
+        outer = ttk.Frame(self.top, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        tree_frame = ttk.LabelFrame(outer, text="账号列表", padding=6)
+        tree_frame.pack(fill="both", expand=True)
+        columns = (
+            "enabled",
+            "label",
+            "key",
+            "platform",
+            "qq",
+            "switch",
+            "password",
+        )
+        self.tree = ttk.Treeview(
+            tree_frame, columns=columns, show="headings", height=8
+        )
+        headings = {
+            "enabled": "启用",
+            "label": "显示名",
+            "key": "key",
+            "platform": "平台",
+            "qq": "WeGame QQ",
+            "switch": "切换方式",
+            "password": "密码",
+        }
+        widths = {
+            "enabled": 50,
+            "label": 110,
+            "key": 90,
+            "platform": 60,
+            "qq": 110,
+            "switch": 180,
+            "password": 80,
+        }
+        for column in columns:
+            self.tree.heading(column, text=headings[column])
+            self.tree.column(
+                column, width=widths[column], anchor="center", stretch=False
+            )
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(
+            tree_frame, orient="vertical", command=self.tree.yview
+        )
+        scrollbar.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        form = ttk.LabelFrame(outer, text="账号信息", padding=8)
+        form.pack(fill="x", pady=(8, 0))
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+
+        self.label_var = tk.StringVar()
+        self.key_var = tk.StringVar()
+        self.qq_var = tk.StringVar()
+        self.matches_var = tk.StringVar()
+        self.pwd_var = tk.StringVar()
+        self.enabled_var = tk.BooleanVar(value=True)
+        self.save_pwd_var = tk.BooleanVar(value=False)
+        self.pwd_status_var = tk.StringVar(value="未保存")
+        self.uid_status_var = tk.StringVar(value="UID：未学习")
+
+        ttk.Label(form, text="显示名").grid(
+            row=0, column=0, sticky="w", pady=3
+        )
+        ttk.Entry(form, textvariable=self.label_var).grid(
+            row=0, column=1, sticky="ew", padx=(4, 12), pady=3
+        )
+        ttk.Checkbutton(
+            form, text="启用", variable=self.enabled_var
+        ).grid(row=0, column=2, sticky="w", pady=3)
+
+        ttk.Label(form, text="key").grid(row=0, column=3, sticky="w", pady=3)
+        self.key_entry = ttk.Entry(form, textvariable=self.key_var)
+        self.key_entry.grid(
+            row=0, column=4, sticky="ew", padx=(4, 0), pady=3
+        )
+
+        ttk.Label(form, text="平台").grid(
+            row=1, column=0, sticky="w", pady=3
+        )
+        self.platform_var = tk.StringVar(value="QQ")
+        self.platform_box = ttk.Combobox(
+            form,
+            textvariable=self.platform_var,
+            values=[name for name, _code in self.PLATFORM_CHOICES],
+            state="readonly",
+        )
+        self.platform_box.grid(
+            row=1, column=1, sticky="w", padx=(4, 12), pady=3
+        )
+        self.platform_box.bind(
+            "<<ComboboxSelected>>", self._on_platform_changed
+        )
+        ttk.Label(form, text="WeGame QQ").grid(
+            row=1, column=2, sticky="w", pady=3
+        )
+        ttk.Entry(form, textvariable=self.qq_var).grid(
+            row=1, column=3, sticky="ew", padx=(4, 12), pady=3
+        )
+        ttk.Label(form, text="切换方式").grid(
+            row=1, column=4, sticky="w", pady=3
+        )
+        self.switch_var = tk.StringVar(
+            value=self.SWITCH_CHOICES[0][0]
+        )
+        self.switch_box = ttk.Combobox(
+            form,
+            textvariable=self.switch_var,
+            values=[name for name, _code in self.SWITCH_CHOICES],
+            state="readonly",
+        )
+        self.switch_box.grid(
+            row=1, column=5, sticky="w", padx=(4, 0), pady=3
+        )
+
+        ttk.Label(form, text="匹配文本").grid(
+            row=2, column=0, sticky="w", pady=3
+        )
+        ttk.Entry(form, textvariable=self.matches_var).grid(
+            row=2,
+            column=1,
+            columnspan=5,
+            sticky="ew",
+            padx=(4, 0),
+            pady=3,
+        )
+
+        ttk.Label(form, text="密码").grid(
+            row=3, column=0, sticky="w", pady=3
+        )
+        ttk.Entry(
+            form, textvariable=self.pwd_var, show="*"
+        ).grid(row=3, column=1, sticky="ew", padx=(4, 12), pady=3)
+        ttk.Checkbutton(
+            form, text="保存密码", variable=self.save_pwd_var
+        ).grid(row=3, column=2, sticky="w", pady=3)
+        ttk.Button(
+            form, text="清除已保存密码", command=self._clear_password
+        ).grid(row=3, column=3, sticky="w", padx=(4, 12), pady=3)
+        ttk.Label(form, textvariable=self.pwd_status_var).grid(
+            row=3, column=4, columnspan=2, sticky="w", pady=3
+        )
+        ttk.Label(form, textvariable=self.uid_status_var).grid(
+            row=4, column=0, columnspan=6, sticky="w", pady=3
+        )
+        ttk.Label(
+            form,
+            text="密码用 Windows DPAPI 加密保存在本机，"
+            "不写入配置/日志/分享包；换电脑需重填。",
+            foreground="#666666",
+        ).grid(row=5, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        self.pwd_var.trace_add("write", self._on_password_edit)
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            buttons, text="新增账号", command=self._new_account
+        ).pack(side="left")
+        ttk.Button(
+            buttons, text="保存到列表", command=self._save_current
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            buttons, text="删除账号", command=self._delete_current
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="上移", command=lambda: self._move(-1)).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(buttons, text="下移", command=lambda: self._move(1)).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(
+            buttons, text="应用并关闭", command=self._apply
+        ).pack(side="right")
+        ttk.Button(buttons, text="取消", command=self._close).pack(
+            side="right", padx=(0, 6)
+        )
+        self.hint_var = tk.StringVar(
+            value="新增/修改后先“保存到列表”，再“应用并关闭”即可热生效。"
+        )
+        ttk.Label(outer, textvariable=self.hint_var, foreground="#555555").pack(
+            anchor="w", pady=(6, 0)
+        )
+
+    def _platform_code(self, value: str) -> str:
+        for name, code in self.PLATFORM_CHOICES:
+            if name == value:
+                return code
+        return "qq"
+
+    def _platform_display(self, code: str) -> str:
+        for name, value in self.PLATFORM_CHOICES:
+            if value == code:
+                return name
+        return "QQ"
+
+    def _switch_code(self, value: str) -> str:
+        for name, code in self.SWITCH_CHOICES:
+            if name == value:
+                return code
+        return "game"
+
+    def _switch_display(self, code: str) -> str:
+        for name, value in self.SWITCH_CHOICES:
+            if value == code:
+                return name
+        return "游戏内选择"
+
+    def _password_state(self, key: str) -> str:
+        if key in self.pending_secrets:
+            return "将清除" if self.pending_secrets[key] is None else "待保存"
+        try:
+            return "已保存" if self.secret.has_password(key) else "未保存"
+        except SecretStoreError:
+            return "读取失败"
+
+    def _refresh_tree(self) -> None:
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        for item in self.items:
+            key = str(item.get("key") or "")
+            if not key:
+                continue
+            platform = str(item.get("platform") or "qq")
+            self.tree.insert(
+                "",
+                "end",
+                iid=key,
+                values=(
+                    "✓" if item.get("enabled", True) else "",
+                    str(item.get("label") or key),
+                    key,
+                    self._platform_display(platform),
+                    str(item.get("wegame_account") or ""),
+                    self._switch_display(str(item.get("switch") or "game")),
+                    self._password_state(key),
+                ),
+            )
+
+    def _on_tree_select(self, _event=None) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            return
+        self._select_key(selection[0], from_tree=True)
+
+    def _select_key(self, key: str, from_tree: bool = False) -> None:
+        item = next(
+            (item for item in self.items if str(item.get("key") or "") == key),
+            None,
+        )
+        if item is None:
+            return
+        self.current_key = key
+        self.label_var.set(str(item.get("label") or key))
+        self.key_var.set(key)
+        self.key_entry.configure(state="disabled")
+        platform = str(item.get("platform") or "qq")
+        self.platform_var.set(self._platform_display(platform))
+        self.qq_var.set(str(item.get("wegame_account") or ""))
+        switch = str(item.get("switch") or "game")
+        self.switch_var.set(self._switch_display(switch))
+        matches = item.get("matches") or []
+        if isinstance(matches, list):
+            self.matches_var.set(", ".join(str(m) for m in matches))
+        else:
+            self.matches_var.set(str(matches))
+        self.enabled_var.set(bool(item.get("enabled", True)))
+        self.pwd_var.set("")
+        self.save_pwd_var.set(False)
+        self.pwd_status_var.set(self._password_state(key))
+        uid = self.account_store.load_uids().get(key)
+        self.uid_status_var.set(
+            "UID：已学习" if uid else "UID：首次登录后自动学习"
+        )
+        self._update_platform_state()
+        self._capture_form_snapshot()
+        if from_tree:
+            return
+        if self.tree.exists(key):
+            self.tree.selection_set(key)
+            self.tree.see(key)
+
+    def _new_account(self) -> None:
+        self.current_key = None
+        self.label_var.set("")
+        self.key_var.set("")
+        self.key_entry.configure(state="normal")
+        self.platform_var.set("QQ")
+        self.qq_var.set("")
+        self.switch_var.set(self.SWITCH_CHOICES[1][0])
+        self.matches_var.set("")
+        self.enabled_var.set(True)
+        self.pwd_var.set("")
+        self.save_pwd_var.set(False)
+        self.pwd_status_var.set("未保存")
+        self.uid_status_var.set("UID：首次登录后自动学习")
+        self._update_platform_state()
+        self._capture_form_snapshot()
+        if self.tree.selection():
+            self.tree.selection_remove(self.tree.selection())
+        self.hint_var.set(
+            "填写显示名、WeGame QQ；需要保存密码时输入密码会自动勾选「保存密码」。"
+        )
+
+    def _on_platform_changed(self, _event=None) -> None:
+        self._update_platform_state()
+
+    def _update_platform_state(self) -> None:
+        if self.platform_var.get() == "微信":
+            self.switch_var.set(self.SWITCH_CHOICES[0][0])
+            self.switch_box.configure(state="disabled")
+        else:
+            self.switch_box.configure(state="readonly")
+
+    def _on_password_edit(self, *_args) -> None:
+        if self.pwd_var.get():
+            self.save_pwd_var.set(True)
+            if self.current_key:
+                self.pwd_status_var.set("待保存")
+
+    def _capture_form_snapshot(self) -> None:
+        self.form_snapshot = (
+            self.label_var.get(),
+            self.key_var.get(),
+            self.platform_var.get(),
+            self.qq_var.get(),
+            self.switch_var.get(),
+            self.matches_var.get(),
+            bool(self.enabled_var.get()),
+            self.pwd_var.get(),
+            bool(self.save_pwd_var.get()),
+        )
+
+    def _form_changed(self) -> bool:
+        if self.form_snapshot is None:
+            return True
+        current = (
+            self.label_var.get(),
+            self.key_var.get(),
+            self.platform_var.get(),
+            self.qq_var.get(),
+            self.switch_var.get(),
+            self.matches_var.get(),
+            bool(self.enabled_var.get()),
+            self.pwd_var.get(),
+            bool(self.save_pwd_var.get()),
+        )
+        return current != self.form_snapshot
+
+    def _save_current(self) -> bool:
+        label = self.label_var.get().strip()
+        if not label:
+            messagebox.showerror("账号错误", "显示名不能为空", parent=self.top)
+            return False
+        key = self.key_var.get().strip()
+        key = re.sub(r"\s+", "", key) or re.sub(r"\s+", "", label)
+        if not key:
+            messagebox.showerror("账号错误", "key 不能为空", parent=self.top)
+            return False
+        duplicate = any(
+            str(item.get("key") or "") == key
+            and (self.current_key is None or str(item.get("key") or "") != self.current_key)
+            for item in self.items
+        )
+        if duplicate:
+            messagebox.showerror(
+                "账号错误", f"key「{key}」已存在", parent=self.top
+            )
+            return False
+        platform = self._platform_code(self.platform_var.get())
+        qq = re.sub(r"\D", "", self.qq_var.get())
+        switch = self._switch_code(self.switch_var.get())
+        if platform == "wechat":
+            switch = "game"
+            qq = ""
+        if switch in ("auto", "wegame") and not qq:
+            messagebox.showerror(
+                "账号错误",
+                "切换方式为自动/WeGame 切换用户时，必须填写 WeGame QQ 号",
+                parent=self.top,
+            )
+            return False
+        matches = [
+            part.strip()
+            for part in re.split(r"[,，;；]", self.matches_var.get())
+            if part.strip()
+        ]
+        if not matches:
+            matches = [qq] if qq else [label]
+        if switch in ("auto", "wegame") and qq and qq not in matches:
+            matches.insert(0, qq)
+        if self.current_key and key != self.current_key:
+            messagebox.showerror(
+                "账号错误",
+                "已有账号的 key 不允许修改；如需更换请删除后新增",
+                parent=self.top,
+            )
+            return False
+
+        pwd = self.pwd_var.get()
+        if pwd and not self.save_pwd_var.get():
+            messagebox.showerror(
+                "密码未保存",
+                "已输入密码但未勾选「保存密码」",
+                parent=self.top,
+            )
+            return False
+        if self.current_key and self.current_key in self.pending_secrets:
+            if pwd:
+                self.pending_secrets[self.current_key] = pwd
+        elif pwd:
+            self.pending_secrets[key] = pwd
+        elif self.save_pwd_var.get():
+            existing = (
+                key in self.pending_secrets
+                and self.pending_secrets[key] is not None
+            ) or (key not in self.pending_secrets and self.secret.has_password(key))
+            if not existing:
+                messagebox.showerror(
+                    "密码未填写",
+                    "勾选了「保存密码」但没有输入密码",
+                    parent=self.top,
+                )
+                return False
+
+        data = (
+            next(
+                (
+                    item
+                    for item in self.items
+                    if str(item.get("key") or "") == self.current_key
+                ),
+                None,
+            )
+            if self.current_key
+            else None
+        )
+        if data is None:
+            data = {}
+            self.items.append(data)
+        data["key"] = key
+        data["label"] = label
+        data["platform"] = platform
+        data["wegame_account"] = qq
+        data["switch"] = switch
+        data["matches"] = matches
+        data["enabled"] = bool(self.enabled_var.get())
+        data.pop("match", None)
+
+        if self.current_key is None:
+            old_key = None
+        else:
+            old_key = self.current_key
+        if old_key and old_key != key and old_key in self.pending_secrets:
+            self.pending_secrets[key] = self.pending_secrets.pop(old_key)
+        self.current_key = key
+        self.key_var.set(key)
+        self.key_entry.configure(state="disabled")
+        self.pwd_var.set("")
+        self.save_pwd_var.set(False)
+        self._refresh_tree()
+        if self.tree.exists(key):
+            self.tree.selection_set(key)
+            self.tree.see(key)
+        self.pwd_status_var.set(self._password_state(key))
+        uid = self.account_store.load_uids().get(key)
+        self.uid_status_var.set(
+            "UID：已学习" if uid else "UID：首次登录后自动学习"
+        )
+        self._capture_form_snapshot()
+        self.hint_var.set(f"已保存到列表：{label}（{key}）")
+        return True
+
+    def _clear_password(self) -> None:
+        key = self.current_key
+        self.pwd_var.set("")
+        self.save_pwd_var.set(False)
+        if key:
+            self.pending_secrets[key] = None
+            self.pwd_status_var.set("将清除")
+            self.hint_var.set("保存到列表并应用后将清除该账号的本地密码。")
+        else:
+            self.pwd_status_var.set("未保存")
+            self.hint_var.set("新账号未保存密码。")
+
+    def _delete_current(self) -> None:
+        key = self.current_key
+        if not key:
+            return
+        item = next(
+            (item for item in self.items if str(item.get("key") or "") == key),
+            None,
+        )
+        label = str((item or {}).get("label") or key)
+        if not messagebox.askyesno(
+            "删除账号",
+            f"确定删除「{label}」？\n该账号的本地密码、UID 和已排程点会被清除。",
+            parent=self.top,
+        ):
+            return
+        self.items = [
+            item for item in self.items if str(item.get("key") or "") != key
+        ]
+        self.deleted_keys.add(key)
+        self.pending_secrets.pop(key, None)
+        self.current_key = None
+        self._refresh_tree()
+        if self.items:
+            first = str(self.items[0].get("key") or "")
+            if first:
+                self._select_key(first)
+        else:
+            self._new_account()
+        self.hint_var.set(f"已从列表移除：{label}")
+
+    def _move(self, delta: int) -> None:
+        key = self.current_key
+        if not key:
+            return
+        index = next(
+            (
+                index
+                for index, item in enumerate(self.items)
+                if str(item.get("key") or "") == key
+            ),
+            None,
+        )
+        if index is None:
+            return
+        target = index + delta
+        if target < 0 or target >= len(self.items):
+            return
+        self.items[index], self.items[target] = (
+            self.items[target],
+            self.items[index],
+        )
+        self._refresh_tree()
+        self.tree.selection_set(key)
+        self.tree.see(key)
+
+    def _validate_all(self) -> bool:
+        keys = set()
+        enabled = 0
+        for item in self.items:
+            key = str(item.get("key") or "").strip()
+            label = str(item.get("label") or "").strip()
+            if not key or not label:
+                messagebox.showerror(
+                    "账号错误", "存在 key 或显示名为空的账号", parent=self.top
+                )
+                return False
+            if key in keys:
+                messagebox.showerror(
+                    "账号错误", f"key「{key}」重复", parent=self.top
+                )
+                return False
+            keys.add(key)
+            if item.get("enabled", True):
+                enabled += 1
+            platform = str(item.get("platform") or "qq")
+            switch = str(item.get("switch") or "game")
+            qq = str(item.get("wegame_account") or "")
+            if platform != "wechat" and switch in ("auto", "wegame") and not qq:
+                messagebox.showerror(
+                    "账号错误",
+                    f"账号「{label}」选择了 WeGame 切换，但未填写 WeGame QQ",
+                    parent=self.top,
+                )
+                return False
+        if not self.items:
+            messagebox.showerror(
+                "账号错误", "至少保留一个账号", parent=self.top
+            )
+            return False
+        if enabled == 0:
+            messagebox.showerror(
+                "账号错误", "至少启用一个账号", parent=self.top
+            )
+            return False
+        return True
+
+    def _apply(self) -> None:
+        if self._form_changed() and not self._save_current():
+            return
+        if not self._validate_all():
+            return
+        try:
+            for key, value in self.pending_secrets.items():
+                if value is None:
+                    self.secret.delete_password(key)
+                else:
+                    self.secret.set_password(key, value)
+        except SecretStoreError as exc:
+            messagebox.showerror("密码保存失败", str(exc), parent=self.top)
+            return
+
+        accounts_section = self.config.setdefault("accounts", {})
+        accounts_section["items"] = copy.deepcopy(self.items)
+        current_keys = {
+            str(item.get("key") or "") for item in self.items
+        }
+        for old_key in self.original_keys - current_keys:
+            self.deleted_keys.add(old_key)
+        for key in sorted(self.deleted_keys):
+            if key and key not in current_keys:
+                self.account_store.remove_uid(key)
+                try:
+                    self.secret.delete_password(key)
+                except SecretStoreError:
+                    pass
+        for section_name in ("exchange", "quartermaster"):
+            section = self.config.setdefault(section_name, {})
+            mapping = section.get("accounts")
+            if not isinstance(mapping, dict):
+                mapping = {}
+            mapping = {
+                key: bool(mapping.get(key, True)) for key in current_keys
+            }
+            section["accounts"] = mapping
+
+        path = self.base_dir / "config.json"
+        try:
+            temp = path.with_suffix(".json.tmp")
+            temp.write_text(
+                json.dumps(self.config, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            temp.replace(path)
+        except OSError as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self.top)
+            return
+
+        self.window.logger("[gui] 账号已更新并保存")
+        self.window._rebuild_account_choices()
+        self.window.schedule.reload_accounts()
+        self.window._refresh_exchange_status()
+        self.window._set_status("账号已更新并生效")
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.top.grab_release()
+        except Exception:
+            pass
+        self.top.destroy()

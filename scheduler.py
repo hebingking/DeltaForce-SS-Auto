@@ -41,6 +41,7 @@ class ScheduleManager:
         self.mode = "per_account"
         self.points: list[dict] = []
         self.qm_points: list[dict] = []
+        self._accounts_dirty = False
 
     def start(self) -> None:
         self.scheduler.start()
@@ -91,7 +92,11 @@ class ScheduleManager:
         self._apply(future)
         qm_future: list[dict] = []
         qm_due: list[dict] = []
+        dropped_qm = 0
         for point in data.get("qm_points", []):
+            if not self._qm_point_enabled(point):
+                dropped_qm += 1
+                continue
             try:
                 at = datetime.fromisoformat(point["at"])
             except Exception:
@@ -112,6 +117,11 @@ class ScheduleManager:
                 item["at"] = fire_at
                 self.qm_points.append(item)
         self._apply_qm()
+        if dropped_qm:
+            self.log(
+                f"[sched] 已忽略 {dropped_qm} 个军需处已关闭/账号未勾选的排程"
+            )
+            self._save()
         if overdue:
             keys = None
             if self.mode == "per_account":
@@ -249,6 +259,12 @@ class ScheduleManager:
                 cancel.check()
                 try:
                     exchange_result = self.launcher.run_exchange(account)
+                    if exchange_result.get("skipped") == "no_work":
+                        self.log(
+                            f"[sched] {account['label']} 今日无兑换任务，"
+                            f"跳过（未启动游戏）"
+                        )
+                        continue
                     completed_any = True
                     self._handle_qm_restock(
                         account, exchange_result.get("quartermaster")
@@ -304,8 +320,14 @@ class ScheduleManager:
                 except Exception as exc:
                     self.log(f"[sched] 关闭 WeGame 失败: {exc}")
             cancel.reset()
+            dirty = False
             with self._lock:
                 self._busy = False
+                if self._accounts_dirty:
+                    self._accounts_dirty = False
+                    dirty = True
+            if dirty:
+                self._prune_missing_accounts()
             self._drain_pending()
 
     def _selected_accounts(self, account_keys):
@@ -343,6 +365,12 @@ class ScheduleManager:
                 result = self.launcher.run_exchange(
                     account, supplement_craft=False
                 )
+                if result.get("skipped") == "no_work":
+                    self.log(
+                        f"[sched] {account['label']} 今日无兑换任务，"
+                        f"跳过（未启动游戏）"
+                    )
+                    continue
                 done_labels.append(account["label"])
                 self._handle_qm_restock(
                     account, result.get("quartermaster")
@@ -357,16 +385,15 @@ class ScheduleManager:
                 )
         if done_labels:
             self.notify("仅兑换完成", "、".join(done_labels))
+        else:
+            self.notify(
+                "仅兑换未执行",
+                "今日无待兑换子弹或军需处任务",
+            )
         return bool(done_labels)
 
     def _run_craft_only_phase(self, reason: str, account_keys) -> bool:
         self.log(f"[sched] 执行仅制造领取（{reason}）")
-        if not self.config.get("craft", {}).get("enabled", True):
-            self.log("[sched] 制造功能未启用，跳过仅制造领取")
-            self.notify(
-                "制造领取未执行", "制造功能未启用", error=True
-            )
-            return False
         if winutil.is_desktop_locked():
             self.log("[sched] 当前为锁屏/安全桌面，跳过仅制造领取")
             self.notify("制造领取未执行", "当前锁屏，未执行", error=True)
@@ -380,12 +407,34 @@ class ScheduleManager:
             "[sched] 本次仅制造领取账号: "
             + "、".join(a["label"] for a in accounts)
         )
+        points: list[dict] = []
+        results: dict[str, dict] = {}
+        updated_keys: set[str] = set()
         done_labels: list[str] = []
         for account in accounts:
             cancel.check()
             try:
-                self.launcher.run_craft(account)
+                result = self.launcher.run_craft(account)
                 done_labels.append(account["label"])
+                results[account["key"]] = result
+                captured = datetime.fromisoformat(result["captured_at"])
+                new_points = compute_schedule(
+                    captured,
+                    result["timers"],
+                    self.config["rule"]["group_threshold_minutes"],
+                    self.config["rule"]["buffer_seconds"],
+                )
+                for point in new_points:
+                    point["account"] = account["key"]
+                    point["label"] = account["label"]
+                points.extend(new_points)
+                if new_points:
+                    updated_keys.add(account["key"])
+                else:
+                    self.log(
+                        f"[sched] {account['label']} 未生成新排程，"
+                        f"保留原排程"
+                    )
                 self.log(f"[sched] {account['label']} 仅制造领取完成")
             except RunCancelled:
                 raise
@@ -398,8 +447,37 @@ class ScheduleManager:
                     str(exc),
                     error=True,
                 )
+        if not updated_keys:
+            self.log(
+                "[sched] 本次仅制造领取没有生成新排程，保留原排程"
+            )
+            self._save()
+        else:
+            keys = updated_keys
+            kept = [
+                p
+                for p in self.points
+                if p.get("account") not in keys
+                and not (
+                    set(p.get("accounts") or []) & keys
+                )
+            ]
+            self.set_points(kept + points, "per_account")
         if done_labels:
-            self.notify("制造领取完成", "、".join(done_labels))
+            parts: list[str] = []
+            for account in accounts:
+                result = results.get(account["key"])
+                if not result:
+                    continue
+                timers = result.get("timers", {})
+                text = "；".join(
+                    f"{name} {data.get('text') or data.get('seconds')}"
+                    for name, data in timers.items()
+                ) or "无倒计时"
+                parts.append(f"{account['label']}：{text}")
+            self.notify(
+                "制造领取完成", " | ".join(parts) or "无结果"
+            )
         return bool(done_labels)
 
     def _drain_pending(self) -> None:
@@ -429,6 +507,85 @@ class ScheduleManager:
         ]
         self.points.sort(key=lambda point: point["at"])
         self._apply(self.points)
+        self._save()
+
+    def reload_accounts(self) -> None:
+        if self.is_busy():
+            self._accounts_dirty = True
+            self.log("[sched] 账号已修改，将在本次流程结束后刷新排程")
+            return
+        self._prune_missing_accounts()
+
+    def _account_by_key(self, key: str):
+        for account in get_accounts(self.config):
+            if account["key"] == key:
+                return account
+        return None
+
+    def _qm_point_enabled(self, point: dict) -> bool:
+        key = str(point.get("account") or "")
+        if not key:
+            return False
+        account = self._account_by_key(key)
+        checker = getattr(self.launcher, "quartermaster_has_items", None)
+        return bool(account and checker and checker(account))
+
+    def _prune_disabled_qm_points(self) -> None:
+        kept = [
+            point
+            for point in self.qm_points
+            if self._qm_point_enabled(point)
+        ]
+        if len(kept) == len(self.qm_points):
+            return
+        dropped = len(self.qm_points) - len(kept)
+        self.qm_points = kept
+        self._apply_qm()
+        self._save()
+        self.log(f"[sched] 已移除 {dropped} 个军需处已关闭的残留排程")
+
+    @staticmethod
+    def _point_keys(point: dict) -> list[str]:
+        raw = point.get("accounts") or (
+            [point.get("account")] if point.get("account") else []
+        )
+        return sorted({str(key) for key in raw if key})
+
+    def _prune_missing_accounts(self) -> None:
+        accounts = {
+            account["key"]: account for account in get_accounts(self.config)
+        }
+        kept_points: list[dict] = []
+        for point in self.points:
+            keys = self._point_keys(point)
+            if keys and not all(key in accounts for key in keys):
+                self.log(
+                    "[sched] 移除已删除/禁用账号的排程: "
+                    + "、".join(key for key in keys if key not in accounts)
+                )
+                continue
+            if keys:
+                point["label"] = accounts[keys[0]]["label"]
+            kept_points.append(point)
+        self.points = kept_points
+
+        kept_qm: list[dict] = []
+        for point in self.qm_points:
+            key = str(point.get("account") or "")
+            if not self._qm_point_enabled(point):
+                self.log(
+                    f"[sched] 移除已关闭/账号未勾选的军需处排程: "
+                    f"{key or '未知'}"
+                )
+                continue
+            account = accounts.get(key)
+            if account is not None:
+                point["label"] = account["label"]
+            kept_qm.append(point)
+        self.qm_points = kept_qm
+
+        self._apply(self.points)
+        self._apply_qm()
         self._save()
 
     def _apply(self, points: list[dict]) -> None:
@@ -488,8 +645,17 @@ class ScheduleManager:
         if account_keys is not None:
             wanted = set(account_keys)
             accounts = [a for a in accounts if a["key"] in wanted]
+        accounts = [
+            account
+            for account in accounts
+            if self.launcher.quartermaster_has_items(account)
+        ]
         if not accounts:
-            self.log("[sched] 军需处重试没有可执行账号")
+            self.log(
+                "[sched] 军需处已关闭/账号未勾选/无物品，"
+                "跳过并清理残留排程"
+            )
+            self._prune_disabled_qm_points()
             return False
         if winutil.is_desktop_locked():
             minutes = max(1, int(self.config.get("lock_retry_minutes", 5)))
@@ -525,6 +691,7 @@ class ScheduleManager:
                     error=True,
                 )
         self._prune_qm_points()
+        self._prune_disabled_qm_points()
         self.notify(
             "军需处补货完成",
             "、".join(a["label"] for a in accounts) if completed else "无结果",
@@ -556,6 +723,11 @@ class ScheduleManager:
     def _schedule_qm_retry(
         self, account_key: str, label: str, at_iso: str
     ) -> None:
+        if not self._qm_point_enabled({"account": account_key}):
+            self.log(
+                f"[sched] 军需处已关闭/账号未勾选，忽略补货排程（{label}）"
+            )
+            return
         try:
             at = datetime.fromisoformat(at_iso)
         except Exception:
@@ -603,6 +775,8 @@ class ScheduleManager:
         grace = int(max(1800, min(catch_up_hours * 3600, 86400)))
         now = datetime.now()
         for point in self.qm_points:
+            if not self._qm_point_enabled(point):
+                continue
             try:
                 at = datetime.fromisoformat(point["at"])
             except Exception:
@@ -699,6 +873,8 @@ class ScheduleManager:
             for point in self.points
         ]
         for point in self.qm_points:
+            if not self._qm_point_enabled(point):
+                continue
             lines.append(
                 f"{point['at'][:19].replace('T', ' ')}  "
                 f"{point.get('label') or '默认'}  军需处补货重试"

@@ -78,7 +78,8 @@
     "mode_select": 120,
     "activity": 90,
     "lobby": 90,
-    "teqin": 60
+    "teqin": 60,
+    "wegame_login": 90
   },
   "poll": {
     "interval": 2.0
@@ -91,6 +92,9 @@
       {
         "key": "QQ",
         "label": "QQ",
+        "platform": "qq",
+        "wegame_account": "",
+        "switch": "game",
         "matches": [
           "QQ"
         ],
@@ -100,6 +104,9 @@
       {
         "key": "WX",
         "label": "微信",
+        "platform": "wechat",
+        "wegame_account": "",
+        "switch": "game",
         "matches": [
           "微信"
         ],

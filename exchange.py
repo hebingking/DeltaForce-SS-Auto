@@ -117,6 +117,7 @@ class ExchangeRunner:
         reader: Reader | None = None,
         base_dir=None,
         history_path=None,
+        recover_page=None,
     ):
         self.config = config
         self.log = logger
@@ -125,6 +126,7 @@ class ExchangeRunner:
         self.items = self._configured_items()
         self._search_box = None
         self.workshop = Workshop(config, logger, self.reader)
+        self.recover_page = recover_page
         self.base_dir = Path(base_dir) if base_dir else BASE_DIR
         self.history_path = (
             Path(history_path)
@@ -256,7 +258,7 @@ class ExchangeRunner:
             self.log("[exchange] 没有配置子弹，跳过")
             return []
         self.refresh_history()
-        if not self._open_market(game):
+        if not self._open_market_with_recovery(game):
             raise ExchangeError("未能进入交易行页面")
         cancel.check()
         results: list[dict] = []
@@ -363,6 +365,102 @@ class ExchangeRunner:
                 if self._market_ready(lines, image.size):
                     return True
             time.sleep(0.8)
+        return False
+
+    def _is_teqin_page(self, lines, size) -> bool:
+        try:
+            return len(self.workshop._labels(lines, size)) >= 3
+        except Exception:
+            return False
+
+    def _market_nav(self, lines, size):
+        return find_line(lines, "交易行", y_max=size[1] * 0.12)
+
+    def _dump_page_lost(self, tag, image, lines, attempt=None) -> None:
+        if image is None:
+            return
+        try:
+            out_dir = self.base_dir / "logs" / "debug" / "exchange"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S_%f}"
+            suffix = f"_try{attempt}" if attempt else ""
+            path = out_dir / f"exchange_{tag}_{stamp}{suffix}.png"
+            image.save(path)
+            try:
+                winutil.capture_screen().save(
+                    out_dir / f"exchange_{tag}_{stamp}{suffix}_desktop.png"
+                )
+            except Exception:
+                pass
+            dump = "\n".join(
+                f"{normalize(line.text)!r}\t"
+                f"cx={line.cx:.1f}\tcy={line.cy:.1f}\t"
+                f"score={line.score:.2f}"
+                for line in sorted(lines, key=lambda item: (item.cy, item.cx))
+            )
+            (out_dir / f"exchange_{tag}_{stamp}{suffix}.txt").write_text(
+                dump or "(无识别结果)", encoding="utf-8"
+            )
+            self.log(f"[exchange] 现场已保存: {path}")
+        except Exception as exc:
+            self.log(f"[exchange] 保存页面丢失现场失败: {exc}")
+
+    def _recover_entry(self, game) -> bool:
+        for _ in range(2):
+            snapshot = self._snapshot(game)
+            if snapshot is None:
+                time.sleep(1.0)
+                continue
+            image, lines = snapshot
+            size = image.size
+            if self._market_ready(lines, size):
+                self.log("[exchange] 已在交易行，继续兑换")
+                return True
+            if self._is_teqin_page(lines, size):
+                self.log("[exchange] 已在特勤处，重新点击交易行")
+                return self._open_market(game)
+            text = self._text(lines)
+            if any(
+                word in text
+                for word in ("在售最低价", "挂单", "平均单价", "清单")
+            ) or self._has_any(text, DIALOG_MODAL_WORDS):
+                self.log("[exchange] 关闭残留详情/弹窗后重试")
+                winutil.press_key("escape")
+                time.sleep(1.0)
+                continue
+            if self._market_nav(lines, size) is not None:
+                self.log("[exchange] 点击顶部交易行恢复")
+                return self._open_market(game)
+            if self.recover_page is None:
+                return False
+            self.log("[exchange] 页面不在特勤处/交易行，调用页面导航")
+            try:
+                if self.recover_page(game):
+                    return self._open_market(game)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[exchange] 页面导航失败: {exc}")
+            return False
+        return self._open_market(game)
+
+    def _open_market_with_recovery(self, game, attempts: int = 3) -> bool:
+        for attempt in range(1, attempts + 1):
+            if self._open_market(game):
+                return True
+            snapshot = self._snapshot(game)
+            if snapshot is not None:
+                self._dump_page_lost(
+                    "market_entry_fail", snapshot[0], snapshot[1], attempt
+                )
+            if attempt >= attempts:
+                break
+            self.log(
+                f"[exchange] 进入交易行失败（第{attempt}次），"
+                f"重新定位入口"
+            )
+            if not self._recover_entry(game):
+                time.sleep(1.5)
         return False
 
     def _search_box_xy(self, image, lines):
@@ -676,7 +774,28 @@ class ExchangeRunner:
             return {"item": name, "ok": False, "skipped": "disabled"}
 
         image, lines = modal
-        change = self._price_change(image, lines)
+        change = "unknown"
+        discount = None
+        for attempt in range(3):
+            change = self._price_change(image, lines)
+            discount = self._parse_discount(lines)
+            if change == "up":
+                break
+            if change == "down" and discount is not None:
+                break
+            if attempt >= 2:
+                break
+            wait = 1.0 + attempt * 0.3
+            self.log(
+                f"[exchange] 折扣/涨跌未就绪，{wait:.1f}s 后重试"
+                f"（第{attempt + 2}次快照）"
+            )
+            time.sleep(wait)
+            snapshot = self._snapshot(
+                game, DIALOG_REGION, fast=(attempt == 0)
+            )
+            if snapshot is not None:
+                image, lines = snapshot
         if change == "up":
             self.log("[exchange] 红色涨价，不兑换")
             winutil.press_key("escape")
@@ -686,14 +805,15 @@ class ExchangeRunner:
             return {"item": name, "ok": False, "skipped": "price_up"}
         if change == "unknown":
             self.log("[exchange] 无法判断涨跌颜色，跳过")
+            self._dump_page_lost("price_change_unknown", image, lines)
             winutil.press_key("escape")
             time.sleep(1.0)
             self._back_to_search(game)
             self.log(f"[exchange] {name} 耗时 {time.time() - started:.1f}s（跳过）")
             return {"item": name, "ok": False, "skipped": "unknown_change"}
-        discount = self._parse_discount(lines)
         if discount is None:
             self.log("[exchange] 未识别到折扣百分比，跳过")
+            self._dump_page_lost("discount_unknown", image, lines)
             winutil.press_key("escape")
             time.sleep(1.0)
             self._back_to_search(game)
@@ -1010,66 +1130,149 @@ class ExchangeRunner:
     def _back_to_search(self, game) -> None:
         for _ in range(3):
             snapshot = self._snapshot(game)
-            if snapshot is not None:
-                image, lines = snapshot
-                text = self._text(lines)
-                if self._has_any(
-                    text, EXCHANGE_SUCCESS_WORDS + EXCHANGE_FAILURE_WORDS
-                ):
-                    self.log("[exchange] 发现结果弹窗，先关闭")
-                    self._dismiss_result_dialog(game)
-                    continue
-                modal = any(
-                    key in text for key in ("清单", "军需处兑换", "确定用以下物品")
+            if snapshot is None:
+                time.sleep(0.8)
+                continue
+            image, lines = snapshot
+            text = self._text(lines)
+            if self._has_any(
+                text, EXCHANGE_SUCCESS_WORDS + EXCHANGE_FAILURE_WORDS
+            ):
+                self.log("[exchange] 发现结果弹窗，先关闭")
+                self._dismiss_result_dialog(game)
+                continue
+            modal = any(
+                key in text for key in ("清单", "军需处兑换", "确定用以下物品")
+            )
+            if not modal and self._search_page_ready(lines, image.size):
+                return
+            if (
+                self._is_teqin_page(lines, image.size)
+                or self._market_nav(lines, image.size) is not None
+            ):
+                self.log("[exchange] 已离开交易行，停止 ESC，准备重新进入")
+                break
+            if any(
+                word in text
+                for word in (
+                    "前往游玩",
+                    "开始游戏",
+                    "返回大厅",
+                    "烽火地带",
+                    "全面战场",
                 )
-                if not modal and self._search_page_ready(lines, image.size):
-                    return
-                dismiss = self._find_dismiss_button(lines, image.size)
-                if dismiss is not None:
-                    self.log(
-                        f"[exchange] 关闭弹窗 @({dismiss.cx:.0f},{dismiss.cy:.0f})"
-                    )
-                    winutil.click_client(game.hwnd, dismiss.cx, dismiss.cy)
-                    time.sleep(0.9)
-                    continue
-            winutil.press_key("escape")
-            time.sleep(0.9)
+            ):
+                self.log("[exchange] 已退回游戏主页，停止 ESC，准备重新进入")
+                break
+            dismiss = self._find_dismiss_button(lines, image.size)
+            if dismiss is not None:
+                self.log(
+                    f"[exchange] 关闭弹窗 @({dismiss.cx:.0f},{dismiss.cy:.0f})"
+                )
+                winutil.click_client(game.hwnd, dismiss.cx, dismiss.cy)
+                time.sleep(0.9)
+                continue
+            if modal or any(
+                word in text for word in ("在售最低价", "挂单", "平均单价")
+            ):
+                winutil.press_key("escape")
+                time.sleep(0.9)
+                continue
+            self.log("[exchange] 未识别当前页面，停止 ESC 并重新定位")
+            break
+
         snapshot = self._snapshot(game)
         if snapshot is not None:
             image, lines = snapshot
-            nav = find_line(lines, "交易行", y_max=image.size[1] * 0.12)
+            if self._search_page_ready(lines, image.size):
+                return
+            nav = self._market_nav(lines, image.size)
             if nav is not None:
-                self.log("[exchange] ESC 未确认交易行，点击顶部交易行恢复")
+                self.log("[exchange] 点击顶部交易行恢复")
                 winutil.click_client(game.hwnd, nav.cx, nav.cy)
                 time.sleep(1.2)
+                snapshot = self._snapshot(game)
+                if snapshot is not None and self._search_page_ready(
+                    snapshot[1], snapshot[0].size
+                ):
+                    return
+        if self.recover_page is not None:
+            self.log("[exchange] 仍未回到交易行，调用页面导航")
+            if self._recover_entry(game):
+                return
         snapshot = self._snapshot(game)
         if snapshot is not None:
-            image, lines = snapshot
-            if not self._search_page_ready(lines, image.size):
-                self.log("[exchange] 警告：未能回到交易行搜索页")
+            self._dump_page_lost(
+                "back_to_search_fail", snapshot[0], snapshot[1]
+            )
+        self.log("[exchange] 警告：未能回到交易行搜索页")
 
     def _return_to_teqin(self, game) -> None:
         for _ in range(4):
             snapshot = self._snapshot(game)
-            if snapshot is not None:
-                image, lines = snapshot
-                if len(self.workshop._labels(lines, image.size)) >= 3:
-                    return
-                nav = find_line(lines, "特勤处", y_max=image.size[1] * 0.12)
-                if nav is not None:
-                    self.log("[exchange] 返回特勤处")
-                    winutil.click_client(game.hwnd, nav.cx, nav.cy)
-                    time.sleep(1.2)
-                    break
-            # 可能还停在物品详情页：顶部没有「特勤处」导航，先 ESC 退一层
-            winutil.press_key("escape")
-            time.sleep(0.9)
+            if snapshot is None:
+                time.sleep(0.8)
+                continue
+            image, lines = snapshot
+            if self._is_teqin_page(lines, image.size):
+                return
+            nav = find_line(lines, "特勤处", y_max=image.size[1] * 0.12)
+            if nav is not None:
+                self.log("[exchange] 返回特勤处")
+                winutil.click_client(game.hwnd, nav.cx, nav.cy)
+                time.sleep(1.2)
+                continue
+            text = self._text(lines)
+            if any(
+                word in text
+                for word in (
+                    "前往游玩",
+                    "开始游戏",
+                    "返回大厅",
+                    "烽火地带",
+                    "全面战场",
+                )
+            ):
+                self.log("[exchange] 已退回游戏主页，停止 ESC，准备导航")
+                break
+            if self._has_any(text, DIALOG_MODAL_WORDS) or any(
+                word in text for word in ("在售最低价", "挂单", "平均单价")
+            ):
+                winutil.press_key("escape")
+                time.sleep(0.9)
+                continue
+            self.log("[exchange] 未识别当前页面，停止 ESC 并重新定位")
+            break
+
         deadline = time.time() + 15
         while time.time() < deadline:
             snapshot = self._snapshot(game)
             if snapshot is not None:
                 image, lines = snapshot
-                if len(self.workshop._labels(lines, image.size)) >= 3:
+                if self._is_teqin_page(lines, image.size):
                     return
             time.sleep(0.8)
+
+        if self.recover_page is not None:
+            self.log("[exchange] 没有回到特勤处，调用页面导航")
+            try:
+                if self.recover_page(game):
+                    deadline = time.time() + 8
+                    while time.time() < deadline:
+                        snapshot = self._snapshot(game)
+                        if snapshot is not None:
+                            image, lines = snapshot
+                            if self._is_teqin_page(lines, image.size):
+                                return
+                        time.sleep(0.8)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[exchange] 返回特勤处导航失败: {exc}")
+
+        snapshot = self._snapshot(game)
+        if snapshot is not None:
+            self._dump_page_lost(
+                "return_teqin_fail", snapshot[0], snapshot[1]
+            )
         self.log("[exchange] 警告：没有回到特勤处页面")

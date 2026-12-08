@@ -9,7 +9,13 @@ from pathlib import Path
 
 import cancel
 import winutil
-from accounts import AccountStore, parse_uid
+from accounts import (
+    AccountStore,
+    SecretStore,
+    SecretStoreError,
+    get_accounts,
+    parse_uid,
+)
 from cancel import RunCancelled
 from exchange import ExchangeRunner
 from ocr_backend import normalize
@@ -22,14 +28,25 @@ class LaunchError(RuntimeError):
     pass
 
 
+class AccountSelectorError(LaunchError):
+    pass
+
+
 class Launcher:
     def __init__(self, config: dict, logger=print, reader: Reader | None = None):
         self.config = config
         self.log = logger
         self.reader = reader or Reader(config, logger)
         self.workshop = Workshop(config, logger, self.reader)
-        self.exchange = ExchangeRunner(config, logger, self.reader)
+        self.exchange = ExchangeRunner(
+            config,
+            logger,
+            self.reader,
+            recover_page=self._recover_exchange_page,
+        )
         self.quartermaster = QuartermasterRunner(config, logger, self.reader)
+        self.secrets = SecretStore()
+        self.session_path = BASE_DIR / "wegame_session.json"
 
     def run(self, account: dict | None = None) -> dict:
         label = account["label"] if account else "默认"
@@ -106,6 +123,17 @@ class Launcher:
         key = account["key"] if account else ""
         return bool((section.get("accounts") or {}).get(key, True))
 
+    def quartermaster_has_items(self, account: dict | None) -> bool:
+        if not self.quartermaster_stage_enabled(account):
+            return False
+        items = self.config.get("quartermaster", {}).get("items", [])
+        return any(
+            isinstance(item, dict)
+            and item.get("enabled", True)
+            and str(item.get("name") or "").strip()
+            for item in items
+        )
+
     def has_exchange(self, account: dict | None) -> bool:
         return self.exchange_stage_enabled(account) or self.quartermaster_stage_enabled(account)
 
@@ -116,14 +144,33 @@ class Launcher:
             + f" 制造领取阶段 {datetime.now():%H:%M:%S}（{label}） "
             + "=" * 24
         )
-        if not self.config.get("craft", {}).get("enabled", True):
-            self.log("[launcher] 制造功能未启用，跳过")
-            return {"craft": "skipped"}
         game = self._prepare_game(account)
+        craft_results: list[dict] = []
         try:
-            results = self.workshop.run(game)
-            self.log(f"[launcher] 制造领取结果: {results}")
-            return {"craft": results}
+            if self.config.get("craft", {}).get("enabled", True):
+                try:
+                    craft_results = self.workshop.run(game)
+                    self.log(
+                        f"[launcher] 制造领取结果: {craft_results}"
+                    )
+                except RunCancelled:
+                    raise
+                except Exception as exc:
+                    self.log(f"[launcher] 制造领取失败: {exc}")
+            else:
+                self.log("[launcher] 制造功能未启用，仅读取倒计时")
+            cancel.check()
+            result = self.reader.read(game)
+            cancel.check()
+            self.log(
+                "[launcher] 读取结果: "
+                + json.dumps(result["timers"], ensure_ascii=False)
+            )
+            result["craft"] = craft_results
+            if account:
+                result["account"] = account["key"]
+                result["account_label"] = account["label"]
+            return result
         finally:
             try:
                 self._quit_game(game, "制造领取完成")
@@ -142,6 +189,38 @@ class Launcher:
             + f" 兑换阶段 {datetime.now():%H:%M:%S}（{label}） "
             + "=" * 24
         )
+        pending: list[str] = []
+        if self.exchange_stage_enabled(account):
+            pending = self.exchange.pending_items(account_key)
+        qm_has_items = self.quartermaster_has_items(account)
+        qm_waiting = False
+        qm_next = None
+        if qm_has_items:
+            qm_waiting, qm_next = self.quartermaster.waiting_for_restock(
+                account_key
+            )
+        qm_work = qm_has_items and not qm_waiting
+        if not pending and not qm_work:
+            if not self.exchange_stage_enabled(account):
+                reason = "子弹兑换未启用"
+            elif not self.exchange.items:
+                reason = "未配置兑换子弹"
+            else:
+                reason = "今日兑换子弹已全部完成"
+            if not qm_has_items:
+                reason += "，军需处未启用/无待执行物品"
+            elif qm_waiting:
+                reason += f"，军需处等待补货 {qm_next or '（时间未识别）'}"
+            else:
+                reason += "，军需处无待执行物品"
+            self.log(
+                f"[launcher] {reason}；跳过兑换阶段（不启动游戏）"
+            )
+            return {
+                "exchange": "skipped",
+                "quartermaster": "skipped",
+                "skipped": "no_work",
+            }
         game = self._prepare_game(account)
         results: dict = {}
         # 兑换前补制造：有闲置工位就领取/制作，全部生产中会快速跳过
@@ -159,7 +238,6 @@ class Launcher:
             self.log("[launcher] 仅兑换模式：跳过补制造")
 
         if self.exchange_stage_enabled(account):
-            pending = self.exchange.pending_items(account_key)
             if not pending:
                 if self.exchange.items:
                     self.log(
@@ -184,17 +262,27 @@ class Launcher:
                     results["exchange"] = str(exc)
                 time.sleep(1.5)
 
-        if self.quartermaster_stage_enabled(account):
-            try:
-                results["quartermaster"] = self.quartermaster.run(
-                    game, account_key
+        if qm_has_items:
+            if qm_waiting:
+                self.log(
+                    f"[launcher] 军需处等待补货 {qm_next}，跳过本轮"
                 )
-            except RunCancelled:
-                raise
-            except Exception as exc:
-                self.log(f"[launcher] 军需处兑换失败: {exc}")
-                results["quartermaster"] = str(exc)
-            time.sleep(1.5)
+                results["quartermaster"] = "skipped"
+            else:
+                if not self._ensure_teqin_page(game, "军需处"):
+                    self.log("[launcher] 未能回到特勤处，跳过军需处")
+                    results["quartermaster"] = "未能回到特勤处，跳过军需处"
+                else:
+                    try:
+                        results["quartermaster"] = self.quartermaster.run(
+                            game, account_key
+                        )
+                    except RunCancelled:
+                        raise
+                    except Exception as exc:
+                        self.log(f"[launcher] 军需处兑换失败: {exc}")
+                        results["quartermaster"] = str(exc)
+                    time.sleep(1.5)
 
         cancel.check()
         self._quit_game(game, "兑换完成")
@@ -259,6 +347,7 @@ class Launcher:
                     self.log(
                         f"[account] UID 不匹配：期望 {expected}，实际 {uid}"
                     )
+                    self._clear_wegame_session()
                     self._quit_game(game)
                     raise LaunchError(
                         f"账号校验失败：目标 {account['label']}，实际 UID {uid}"
@@ -314,7 +403,583 @@ class Launcher:
         )
 
     def _find_wegame(self) -> winutil.WindowInfo | None:
-        return winutil.find_window(exe_hint=self.config["wegeame_process_hint"])
+        return self._find_main_window()
+
+    # ---------- WeGame 多账号切换 ----------
+    def _wegame_candidates(self) -> list[winutil.WindowInfo]:
+        result = []
+        for win in winutil.list_windows():
+            exe = win.exe_path.lower()
+            if "qbblinktrial\\browser.exe" not in exe and not exe.endswith(
+                "\\wegame.exe"
+            ):
+                continue
+            try:
+                _left, _top, width, height = winutil.client_rect(win.hwnd)
+            except Exception:
+                continue
+            if width < 500 or height < 300:
+                continue
+            result.append(win)
+        result.sort(
+            key=lambda win: (
+                0 if (win.title or "") == "WeGame" else 1,
+                0 if "browser.exe" in win.exe_path.lower() else 1,
+            )
+        )
+        return result
+
+    def _find_main_window(self) -> winutil.WindowInfo | None:
+        hint = str(self.config.get("wegeame_process_hint") or "").strip()
+        if hint:
+            window = winutil.find_window(exe_hint=hint)
+            if window is not None:
+                return window
+        for win in self._wegame_candidates():
+            if "browser.exe" in win.exe_path.lower():
+                return win
+        return None
+
+    def _find_login_window(self) -> winutil.WindowInfo | None:
+        main = self._find_main_window()
+        for win in self._wegame_candidates():
+            if main is not None and win.hwnd == main.hwnd:
+                continue
+            if "browser.exe" in win.exe_path.lower():
+                continue
+            try:
+                _image, lines = self.reader.ocr(win, fast=False)
+            except Exception:
+                continue
+            text = self._text(lines)
+            if any(
+                anchor in text
+                for anchor in ("记住密码", "QQ扫码登录", "请输入密码", "重新登录")
+            ):
+                return win
+        return None
+
+    def _load_wegame_session(self) -> dict:
+        try:
+            data = json.loads(self.session_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_wegame_session(
+        self, qq: str, window: winutil.WindowInfo
+    ) -> None:
+        data = {
+            "qq": str(qq),
+            "hwnd": int(window.hwnd),
+            "pid": int(window.pid),
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        try:
+            temp = self.session_path.with_suffix(".json.tmp")
+            temp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            temp.replace(self.session_path)
+        except OSError as exc:
+            self.log(f"[account] 保存 WeGame 会话失败: {exc}")
+
+    def _clear_wegame_session(self) -> None:
+        try:
+            self.session_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.log(f"[account] 清除 WeGame 会话失败: {exc}")
+
+    def _session_matches(
+        self, qq: str, window: winutil.WindowInfo
+    ) -> bool:
+        data = self._load_wegame_session()
+        return (
+            str(data.get("qq") or "") == str(qq)
+            and int(data.get("hwnd") or 0) == int(window.hwnd)
+        )
+
+    def _password_for_qq(self, qq: str) -> str | None:
+        for account in get_accounts(self.config):
+            if account.get("wegame_account") != qq:
+                continue
+            try:
+                return self.secrets.get_password(account["key"])
+            except SecretStoreError as exc:
+                self.log(f"[account] {account['label']} 本地密码读取失败: {exc}")
+                return None
+        return None
+
+    def _dump_login_fail(
+        self, tag: str, window: winutil.WindowInfo | None, lines=None
+    ) -> None:
+        try:
+            out_dir = BASE_DIR / "logs" / "debug" / "account"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+            if window is not None:
+                try:
+                    winutil.capture_client(window.hwnd).save(
+                        out_dir / f"{tag}_{stamp}.png"
+                    )
+                except Exception:
+                    pass
+            try:
+                winutil.capture_screen().save(
+                    out_dir / f"{tag}_desktop_{stamp}.png"
+                )
+            except Exception:
+                pass
+            if lines:
+                (out_dir / f"{tag}_{stamp}.txt").write_text(
+                    "\n".join(
+                        f"{normalize(line.text)}\t({line.cx:.0f},{line.cy:.0f})"
+                        for line in sorted(
+                            lines, key=lambda item: (item.cy, item.cx)
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+            self.log(f"[account] 现场已保存: {out_dir / f'{tag}_{stamp}.png'}")
+        except Exception as exc:
+            self.log(f"[account] 保存现场失败: {exc}")
+
+    def _checkbox_checked(self, image, label_line) -> bool:
+        half = max(6, int(round(label_line.height * 0.65)))
+        cx = int(round(label_line.left - label_line.height * 1.05))
+        cy = int(round(label_line.cy))
+        box = (
+            max(0, cx - half),
+            max(0, cy - half),
+            min(image.size[0], cx + half),
+            min(image.size[1], cy + half),
+        )
+        gray = image.convert("L").crop(box)
+        histogram = gray.histogram()
+        total = sum(histogram)
+        if not total:
+            return False
+        bright = sum(histogram[121:])
+        ratio = bright / total
+        return ratio >= 0.12
+
+    def _ensure_remember_checked(self, login) -> None:
+        image, lines = self.reader.ocr(login, fast=False)
+        label = find_line(lines, "记住密码", y_min=image.size[1] * 0.6)
+        if label is None:
+            self.log("[account] 未找到「记住密码」勾选框，跳过")
+            return
+        checked = self._checkbox_checked(image, label)
+        self.log(
+            f"[account] 记住密码当前"
+            f"{'已勾选' if checked else '未勾选'}"
+        )
+        if checked:
+            return
+        half = max(6, int(round(label.height * 0.65)))
+        cx = int(round(label.left - label.height * 1.05))
+        cy = int(round(label.cy))
+        winutil.click_client(login.hwnd, cx, cy)
+        time.sleep(0.5)
+        try:
+            image = winutil.capture_client(login.hwnd)
+            if self._checkbox_checked(image, label):
+                self.log("[account] 已勾选「记住密码」")
+            else:
+                self.log("[account] 勾选「记住密码」后状态未确认")
+        except Exception as exc:
+            self.log(f"[account] 校验「记住密码」失败: {exc}")
+
+    def _login_account_line(self, lines, size):
+        height = size[1]
+        candidates = []
+        for line in lines:
+            text = normalize(line.text)
+            if not text.isdigit() or not (5 <= len(text) <= 12):
+                continue
+            if not (size[0] * 0.25 <= line.cx <= size[0] * 0.75):
+                continue
+            if not (height * 0.45 <= line.cy <= height * 0.78):
+                continue
+            candidates.append(line)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda line: abs(line.cy - height * 0.617))
+        return candidates[0]
+
+    def _select_login_account(self, login, target: str) -> None:
+        image, lines = self.reader.ocr(login, fast=False)
+        width, height = image.size
+        account = self._login_account_line(lines, image.size)
+        if account is None:
+            self._dump_login_fail("login_account_missing", login, lines)
+            raise LaunchError("登录页未识别到当前 QQ 号")
+        current = normalize(account.text)
+        if current == target:
+            self.log(f"[account] 登录页当前账号已是 {target}")
+            return
+
+        def dropdown_items(lines_):
+            return [
+                line
+                for line in lines_
+                if normalize(line.text).isdigit()
+                and 5 <= len(normalize(line.text)) <= 12
+                and line.cy > account.cy + height * 0.02
+                and line.cy < height * 0.86
+            ]
+
+        extras = dropdown_items(lines)
+        attempts = 0
+        while not extras and attempts < 2:
+            attempts += 1
+            self.log("[account] 打开账号下拉列表")
+            winutil.click_client(login.hwnd, width * 0.585, account.cy)
+            time.sleep(0.9)
+            image, lines = self.reader.ocr(login, fast=False)
+            width, height = image.size
+            account = self._login_account_line(lines, image.size) or account
+            extras = dropdown_items(lines)
+
+        target_line = next(
+            (
+                line
+                for line in extras
+                if normalize(line.text) == target
+            ),
+            None,
+        )
+        if target_line is not None:
+            self.log(
+                f"[account] 选择 QQ {target} "
+                f"@({target_line.cx:.0f},{target_line.cy:.0f})"
+            )
+            winutil.click_client(login.hwnd, target_line.cx, target_line.cy)
+            time.sleep(1.0)
+            image, lines = self.reader.ocr(login, fast=False)
+            account = self._login_account_line(lines, image.size)
+            if account is not None and normalize(account.text) == target:
+                return
+            self.log("[account] 下拉选择后账号未确认，改用输入框")
+        else:
+            self.log(f"[account] 下拉列表未找到 QQ {target}，改用输入框")
+
+        winutil.click_client(login.hwnd, account.cx, account.cy)
+        time.sleep(0.2)
+        winutil.press_ctrl("a")
+        time.sleep(0.1)
+        winutil.type_text_unicode(target)
+        time.sleep(0.8)
+        image, lines = self.reader.ocr(login, fast=False)
+        account = self._login_account_line(lines, image.size)
+        if account is None or normalize(account.text) != target:
+            self._dump_login_fail("login_account_type_fail", login, lines)
+            raise LaunchError(f"WeGame 登录页未能填入 QQ {target}")
+
+    def _fill_login_password(self, login, target: str) -> None:
+        image, lines = self.reader.ocr(login, fast=False)
+        width, height = image.size
+        account = self._login_account_line(lines, image.size)
+        if account is None:
+            self._dump_login_fail("login_password_account_missing", login, lines)
+            raise LaunchError("登录页未识别到当前 QQ 号")
+        empty = find_line(
+            lines, "请输入密码", y_min=height * 0.6, y_max=height * 0.78
+        )
+        if empty is not None:
+            password = self._password_for_qq(target)
+            if not password:
+                self._dump_login_fail(
+                    "login_password_missing", login, lines
+                )
+                raise LaunchError(
+                    f"WeGame 账号 QQ {target} 未保存密码，"
+                    f"请在「账号管理」里填写密码后重试"
+                )
+            x = empty.cx
+            y = empty.cy
+            self.log(f"[account] 填入本地保存的密码（QQ {target}）")
+            winutil.click_client(login.hwnd, x, y)
+            time.sleep(0.2)
+            winutil.press_ctrl("a")
+            time.sleep(0.1)
+            winutil.type_text_unicode(password)
+            time.sleep(0.4)
+        else:
+            self.log(
+                f"[account] WeGame 已记住 QQ {target} 的密码，不覆盖"
+            )
+        self._ensure_remember_checked(login)
+
+    def _click_login_button(self, login) -> None:
+        image, lines = self.reader.ocr(login, fast=False)
+        height = image.size[1]
+        login_line = None
+        for line in lines:
+            if normalize(line.text) != "登录":
+                continue
+            if line.cy < height * 0.75:
+                continue
+            if not (image.size[0] * 0.3 <= line.cx <= image.size[0] * 0.7):
+                continue
+            login_line = line
+            break
+        if login_line is None:
+            self.log("[account] 未找到登录按钮，尝试按 Enter")
+            winutil.press_key("enter")
+            return
+        self.log(
+            f"[account] 点击登录 @({login_line.cx:.0f},{login_line.cy:.0f})"
+        )
+        winutil.click_client(login.hwnd, login_line.cx, login_line.cy)
+
+    def _wait_login_result(self, login, target: str):
+        timeout = float(
+            self.config.get("timeouts", {}).get("wegame_login", 90) or 90
+        )
+        deadline = time.time() + timeout
+        clicks = 1
+        retry_at = time.time() + 8
+        while time.time() < deadline:
+            cancel.check()
+            current_login = self._find_login_window()
+            if current_login is None:
+                main = self._find_main_window()
+                if main is not None and main.hwnd != login.hwnd:
+                    try:
+                        _image, main_lines = self.reader.ocr(main, fast=False)
+                    except Exception:
+                        main_lines = []
+                    main_text = self._text(main_lines)
+                    if any(
+                        anchor in main_text
+                        for anchor in ("商店", "我的游戏", "三角洲行动")
+                    ):
+                        self.log(
+                            f"[account] WeGame 登录成功（QQ {target}）"
+                        )
+                        return main
+                time.sleep(2)
+                continue
+            login = current_login
+            try:
+                _image, lines = self.reader.ocr(login, fast=False)
+            except Exception:
+                time.sleep(2)
+                continue
+            text = self._text(lines)
+            if (
+                "密码错误" in text
+                or "账号或密码" in text
+                or "错误码" in text
+            ):
+                self._dump_login_fail(
+                    f"login_password_error_{target}", login, lines
+                )
+                raise LaunchError(
+                    f"WeGame 登录失败（QQ {target}）：{text[:120]}"
+                )
+            if any(
+                keyword in text
+                for keyword in (
+                    "安全验证",
+                    "滑块",
+                    "短信验证",
+                    "请完成验证",
+                    "验证码",
+                )
+            ):
+                self._dump_login_fail(
+                    f"login_verification_{target}", login, lines
+                )
+                raise LaunchError(
+                    f"WeGame 登录需要验证（QQ {target}），请手动处理后重试"
+                )
+            if (
+                clicks < 2
+                and time.time() >= retry_at
+                and "记住密码" in text
+            ):
+                self.log("[account] 登录页仍停留，重试点击登录一次")
+                self._click_login_button(login)
+                clicks += 1
+                retry_at = time.time() + 10
+            time.sleep(2)
+        self._dump_login_fail(f"login_timeout_{target}", login)
+        raise LaunchError(f"WeGame 登录超时（QQ {target}）")
+
+    def _wait_login_window(self, timeout: float = 20.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            cancel.check()
+            login = self._find_login_window()
+            if login is not None:
+                return login
+            time.sleep(0.8)
+        return None
+
+    def _click_switch_confirm(self) -> None:
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            for win in self._wegame_candidates():
+                try:
+                    _image, lines = self.reader.ocr(win, fast=False)
+                except Exception:
+                    continue
+                target = None
+                for keyword in ("确定", "确认", "退出登录"):
+                    target = find_line(lines, keyword)
+                    if target is not None:
+                        break
+                if target is not None:
+                    self.log(
+                        f"[account] 点击切换确认「{normalize(target.text)}」"
+                    )
+                    winutil.click_client(win.hwnd, target.cx, target.cy)
+                    time.sleep(0.8)
+                    return
+            time.sleep(0.4)
+
+    def _switch_user_via_avatar(self, main) -> None:
+        image = winutil.capture_client(main.hwnd)
+        width, height = image.size
+        region = (
+            int(width * 0.55),
+            int(height * 0.01),
+            width,
+            int(height * 0.5),
+        )
+        for attempt in range(4):
+            if attempt == 0:
+                winutil.press_key("escape")
+                time.sleep(0.3)
+            x = width * 0.8495
+            y = height * (0.0389 if attempt % 2 == 0 else 0.045)
+            self.log(
+                f"[account] 打开头像菜单 第{attempt + 1}次 "
+                f"@({x:.0f},{y:.0f})"
+            )
+            winutil.click_client(main.hwnd, x, y)
+            time.sleep(1.2)
+            try:
+                _image, lines = self.reader.ocr(
+                    main, region=region, fast=False
+                )
+            except Exception as exc:
+                self.log(f"[account] 头像菜单识别失败: {exc}")
+                lines = []
+            target = find_line(
+                lines,
+                "切换用户",
+                x_min=width * 0.6,
+                y_max=height * 0.5,
+            ) or find_line(
+                lines,
+                "切换账号",
+                x_min=width * 0.6,
+                y_max=height * 0.5,
+            )
+            if target is None:
+                self.log("[account] 头像菜单未出现「切换用户」")
+                continue
+            self.log(
+                f"[account] 点击「{normalize(target.text)}」"
+                f"@({target.cx:.0f},{target.cy:.0f})"
+            )
+            winutil.click_client(main.hwnd, target.cx, target.cy)
+            time.sleep(0.8)
+            self._click_switch_confirm()
+            login = self._wait_login_window(20)
+            if login is not None:
+                return
+            self.log("[account] 切换用户后未出现登录窗口")
+        self._dump_login_fail("switch_user_fail", main)
+        raise LaunchError("WeGame 切换用户失败（未出现登录窗口）")
+
+    def _login_wegame_account(self, target_qq: str):
+        login = self._wait_login_window(20)
+        if login is None:
+            self._dump_login_fail("login_window_missing", None)
+            raise LaunchError("WeGame 登录窗口未出现")
+        self._clear_wegame_session()
+        for _ in range(2):
+            try:
+                _image, lines = self.reader.ocr(login, fast=False)
+            except Exception:
+                lines = []
+            text = self._text(lines)
+            if "重新登录" in text:
+                retry = find_line(lines, "重新登录")
+                if retry is not None:
+                    self.log("[account] 点击「重新登录」")
+                    winutil.click_client(login.hwnd, retry.cx, retry.cy)
+                    time.sleep(1.2)
+                    login = self._find_login_window() or login
+                    continue
+            break
+        self.log(f"[account] 登录 WeGame QQ {target_qq}")
+        self._select_login_account(login, target_qq)
+        self._fill_login_password(login, target_qq)
+        self._click_login_button(login)
+        main = self._wait_login_result(login, target_qq)
+        self._save_wegame_session(target_qq, main)
+        return main
+
+    def _handle_wegame_login(self, account: dict | None) -> None:
+        target = ""
+        if account and account.get("switch") in ("wegame", "auto"):
+            target = str(account.get("wegame_account") or "")
+        if not target:
+            target = str(self._load_wegame_session().get("qq") or "")
+        if not target:
+            for item in get_accounts(self.config):
+                if item.get("platform") == "qq" and item.get("wegame_account"):
+                    target = item["wegame_account"]
+                    break
+        if not target:
+            login = self._find_login_window()
+            if login is not None:
+                try:
+                    image, lines = self.reader.ocr(login, fast=False)
+                except Exception:
+                    image, lines = None, []
+                if image is not None:
+                    current = self._login_account_line(lines, image.size)
+                    if current is not None:
+                        target = normalize(current.text)
+                        self.log(
+                            f"[account] 使用登录页当前 QQ {target} 自动登录"
+                        )
+        if not target:
+            raise LaunchError(
+                "WeGame 处于登录界面，且没有可用的 WeGame 账号可自动登录"
+            )
+        self._login_wegame_account(target)
+
+    def _ensure_wegame_account(
+        self, account: dict, force: bool = False
+    ) -> winutil.WindowInfo:
+        target = str(account.get("wegame_account") or "")
+        if not target:
+            raise LaunchError(
+                f"{account['label']} 未配置 WeGame QQ 号，无法切换用户"
+            )
+        main = self._ensure_wegame(account)
+        if not force and self._session_matches(target, main):
+            self.log(
+                f"[account] WeGame 已是 {account['label']}（QQ {target}），"
+                f"跳过切换"
+            )
+            return main
+        self.log(
+            f"[account] 切换 WeGame 用户到 {account['label']}（QQ {target}）"
+        )
+        self._clear_wegame_session()
+        self._switch_user_via_avatar(main)
+        return self._login_wegame_account(target)
 
     def close_wegame_window(self, delay_seconds: float = 0) -> None:
         delay = max(0.0, float(delay_seconds or 0))
@@ -389,12 +1054,22 @@ class Launcher:
         except Exception as exc:  # 落盘失败不能影响主流程
             self.log(f"[launcher] 保存启动现场失败: {exc}")
 
-    def _ensure_wegame(self) -> winutil.WindowInfo:
-        window = self._find_wegame()
+    def _ensure_wegame(self, account: dict | None = None) -> winutil.WindowInfo:
+        window = self._find_main_window()
         if window:
             self.log("[launcher] WeGame 已在运行")
             winutil.activate(window.hwnd)
             return window
+
+        login = self._find_login_window()
+        if login is not None:
+            self.log("[launcher] WeGame 处于登录界面，尝试自动登录")
+            self._handle_wegame_login(account)
+            window = self._find_main_window()
+            if window:
+                winutil.activate(window.hwnd)
+                return window
+            raise LaunchError("WeGame 登录后未找到主窗口")
 
         exe = self.config["wegeame_exe"]
         self.log(f"[launcher] 启动 WeGame: {exe}")
@@ -403,10 +1078,18 @@ class Launcher:
         deadline = time.time() + timeout
         while time.time() < deadline:
             cancel.check()
-            window = self._find_wegame()
+            window = self._find_main_window()
             if window:
                 winutil.activate(window.hwnd)
                 return window
+            login = self._find_login_window()
+            if login is not None:
+                self.log("[launcher] WeGame 启动后处于登录界面，尝试自动登录")
+                self._handle_wegame_login(account)
+                window = self._find_main_window()
+                if window:
+                    winutil.activate(window.hwnd)
+                    return window
             time.sleep(2)
         raise LaunchError("等待 WeGame 窗口超时")
 
@@ -427,14 +1110,35 @@ class Launcher:
                 )
 
     def _open_delta_and_launch(self, account: dict | None = None) -> None:
-        window = self._ensure_wegame()
+        mode = (account or {}).get("switch", "game")
+        if account and mode == "wegame":
+            self._ensure_wegame_account(account)
+            self._open_delta_flow(account, use_selector=False)
+            return
+        try:
+            self._open_delta_flow(account, use_selector=True)
+        except AccountSelectorError:
+            if (
+                not account
+                or mode != "auto"
+                or not account.get("wegame_account")
+            ):
+                raise
+            self.log("[account] 游戏内账号选择失败，回退 WeGame 切换用户")
+            self._ensure_wegame_account(account, force=True)
+            self._open_delta_flow(account, use_selector=False)
+
+    def _open_delta_flow(
+        self, account: dict | None = None, use_selector: bool = True
+    ) -> None:
+        window = self._ensure_wegame(account)
         timeout = self.config["timeouts"]["wegame_home"]
         deadline = time.time() + timeout
         clicked_my_games = False
         opened_detail = False
         while time.time() < deadline:
             cancel.check()
-            current = self._find_wegame()
+            current = self._find_main_window()
             if current is not None and current.hwnd != window.hwnd:
                 window = current
                 winutil.activate(window.hwnd)
@@ -472,7 +1176,9 @@ class Launcher:
             raise LaunchError("WeGame 首页未找到「三角洲行动」")
 
         detail_timeout = self.config["timeouts"]["detail_page"]
-        if self._wait_detail_start(window, account, min(20.0, detail_timeout)):
+        if self._wait_detail_start(
+            window, account, min(20.0, detail_timeout), use_selector
+        ):
             return
 
         # 冷启动时首页可能还在过渡布局，第一次点击未必打开详情页：
@@ -499,14 +1205,22 @@ class Launcher:
                 candidates.sort(key=lambda line: (line.cy, line.cx), reverse=True)
                 self._click(window, candidates[0])
                 time.sleep(3)
-                if self._wait_detail_start(window, account, detail_timeout):
+                if self._wait_detail_start(
+                    window, account, detail_timeout, use_selector
+                ):
                     return
                 break
             time.sleep(1.5)
         self._dump_launch_fail(window, account)
         raise LaunchError("三角洲详情页未找到「启动」按钮")
 
-    def _wait_detail_start(self, window, account: dict | None, timeout: float) -> bool:
+    def _wait_detail_start(
+        self,
+        window,
+        account: dict | None,
+        timeout: float,
+        use_selector: bool = True,
+    ) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             cancel.check()
@@ -525,7 +1239,7 @@ class Launcher:
             if starts:
                 starts.sort(key=lambda line: (line.cy, line.cx))
                 start = starts[-1]
-                if account is not None:
+                if account is not None and use_selector:
                     self._switch_wegame_account(
                         window, account, start, size, lines
                     )
@@ -900,7 +1614,7 @@ class Launcher:
             for line in last_lines
             if normalize(line.text)
         ]
-        raise LaunchError(
+        raise AccountSelectorError(
             f"未能确认 WeGame 账号切换到「{account['label']}」"
             f"（已重开 3 次，最后一次可见文字："
             f"{'、'.join(seen[:12]) or '无'}）"
@@ -978,14 +1692,20 @@ class Launcher:
         start = find_line(lines, "开始游戏", y_max=height * 0.2)
         return nav is not None and start is not None
 
-    def _drive_to_teqin(self, game: winutil.WindowInfo) -> None:
+    def _drive_to_teqin(
+        self, game: winutil.WindowInfo, timeout: float | None = None
+    ) -> None:
         timeouts = self.config["timeouts"]
         total = (
-            timeouts["mode_select"]
-            + timeouts["activity"]
-            + timeouts["lobby"]
-            + timeouts["teqin"]
-            + 60
+            float(timeout)
+            if timeout is not None
+            else (
+                timeouts["mode_select"]
+                + timeouts["activity"]
+                + timeouts["lobby"]
+                + timeouts["teqin"]
+                + 60
+            )
         )
         interval = self.config["poll"]["interval"]
         deadline = time.time() + total
@@ -1096,3 +1816,57 @@ class Launcher:
             time.sleep(interval)
 
         raise LaunchError("等待进入大厅/特勤处超时")
+
+    def _dump_game_page(self, game, tag: str) -> None:
+        try:
+            out_dir = BASE_DIR / "logs" / "debug" / "fail"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S_%f}"
+            winutil.capture_client(game.hwnd).save(
+                out_dir / f"{tag}_{stamp}.png"
+            )
+            try:
+                winutil.capture_screen().save(
+                    out_dir / f"{tag}_desktop_{stamp}.png"
+                )
+            except Exception:
+                pass
+            self.log(f"[launcher] 游戏现场已保存: {out_dir / f'{tag}_{stamp}.png'}")
+        except Exception as exc:
+            self.log(f"[launcher] 保存游戏现场失败: {exc}")
+
+    def _recover_exchange_page(self, game) -> bool:
+        self.log("[launcher] 页面不在特勤处，尝试重新进入")
+        try:
+            self._drive_to_teqin(game, timeout=75)
+            return True
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"[launcher] 重新进入特勤处失败: {exc}")
+            self._dump_game_page(game, "exchange_recover_fail")
+            return False
+
+    def _ensure_teqin_page(self, game, stage: str) -> bool:
+        size, lines = self._ocr(game)
+        if size is not None and lines and self._is_teqin_page(
+            lines, size[1]
+        ):
+            return True
+        if size is not None and lines:
+            nav = find_line(lines, "特勤处", y_max=size[1] * 0.12)
+            if nav is not None:
+                self.log(f"[launcher] {stage}前点击顶部「特勤处」")
+                self._click(game, nav)
+                deadline = time.time() + 8
+                while time.time() < deadline:
+                    size, lines = self._ocr(game)
+                    if (
+                        size is not None
+                        and lines
+                        and self._is_teqin_page(lines, size[1])
+                    ):
+                        return True
+                    time.sleep(0.8)
+        self.log(f"[launcher] {stage}前页面不是特勤处，尝试重新进入")
+        return self._recover_exchange_page(game)

@@ -70,6 +70,136 @@ class QuartermasterRunner:
         except Exception:
             return []
 
+    def _next_times_path(self) -> Path:
+        return self.base_dir / "quartermaster_next.json"
+
+    def _load_next_times(self) -> dict:
+        try:
+            data = json.loads(
+                self._next_times_path().read_text(encoding="utf-8")
+            )
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {"accounts": {}}
+
+    def _save_next_times(self, data: dict) -> None:
+        try:
+            path = self._next_times_path()
+            temp = path.with_suffix(".json.tmp")
+            temp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            temp.replace(path)
+        except Exception as exc:
+            self.log(f"[quartermaster] 保存补货时间失败: {exc}")
+
+    @staticmethod
+    def _item_key(item: dict) -> str:
+        return "|".join(
+            str(item.get(key) or "").strip()
+            for key in ("department", "category", "name")
+        )
+
+    @staticmethod
+    def _normalize_quantity(value):
+        if value is None or str(value).strip().lower() in (
+            "",
+            "max",
+            "满",
+            "限购",
+        ):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return str(value).strip()
+
+    def waiting_for_restock(self, account_key: str):
+        """所有配置物品都有未来补货时间时，返回 (True, 最早时间)。"""
+        self.qm_config = self.config.get("quartermaster", {})
+        if not self.qm_config.get("enabled", False):
+            return False, None
+        accounts = self.qm_config.get("accounts") or {}
+        if not accounts.get(account_key, True):
+            return False, None
+        items = self._configured_items()
+        if not items:
+            return False, None
+        account_map = (
+            self._load_next_times().get("accounts", {}).get(account_key) or {}
+        )
+        now = datetime.now()
+        times = []
+        for item in items:
+            entry = account_map.get(self._item_key(item))
+            if not isinstance(entry, dict):
+                return False, None
+            if (
+                entry.get("department") != item["department"]
+                or entry.get("category") != item["category"]
+                or entry.get("name") != item["name"]
+                or self._normalize_quantity(entry.get("quantity"))
+                != self._normalize_quantity(item.get("quantity"))
+            ):
+                return False, None
+            try:
+                at = datetime.fromisoformat(entry["next_at"])
+            except (KeyError, TypeError, ValueError):
+                return False, None
+            if at <= now:
+                return False, None
+            times.append(at)
+        return True, min(times).isoformat(timespec="seconds")
+
+    def _save_wait_times(self, account_key: str, results) -> None:
+        if not isinstance(results, list):
+            return
+        items = self._configured_items()
+        by_name = {item["name"]: item for item in items}
+        allowed = {self._item_key(item) for item in items}
+        data = self._load_next_times()
+        accounts = data.setdefault("accounts", {})
+        account_map = accounts.get(account_key)
+        if not isinstance(account_map, dict):
+            account_map = {}
+        account_map = {
+            key: value
+            for key, value in account_map.items()
+            if key in allowed
+        }
+        now = datetime.now().isoformat(timespec="seconds")
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            item = by_name.get(str(result.get("item") or ""))
+            if item is None:
+                continue
+            key = self._item_key(item)
+            restock_at = result.get("restock_at")
+            if restock_at:
+                try:
+                    datetime.fromisoformat(restock_at)
+                except (TypeError, ValueError):
+                    continue
+                account_map[key] = {
+                    "department": item["department"],
+                    "category": item["category"],
+                    "name": item["name"],
+                    "quantity": item.get("quantity"),
+                    "next_at": restock_at,
+                    "updated_at": now,
+                }
+            else:
+                account_map.pop(key, None)
+        if account_map:
+            accounts[account_key] = account_map
+        else:
+            accounts.pop(account_key, None)
+        self._save_next_times(data)
+
     def _record(self, account_key: str, item: dict, quantity, status: str) -> None:
         entry = {
             "time": datetime.now().isoformat(timespec="seconds"),
@@ -166,10 +296,11 @@ class QuartermasterRunner:
         )
 
     def _select_category(self, game, department: str, category: str) -> bool:
-        for _attempt in range(2):
+        for attempt in range(5):
             snapshot = self._snapshot(game)
             if snapshot is None:
-                return False
+                time.sleep(1.0)
+                continue
             image, lines = snapshot
             height = image.size[1]
             # 军需处首页是五个大部门卡片，部门名约在 0.5h；进入后
@@ -184,13 +315,18 @@ class QuartermasterRunner:
                     y_max=height * 0.9,
                 )
                 if dept is None:
-                    self.log(f"[quartermaster] 未找到部门「{department}」")
-                    return False
+                    self.log(
+                        f"[quartermaster] 未找到部门「{department}」，"
+                        f"页面可能仍在加载，重试 {attempt + 1}/5"
+                    )
+                    time.sleep(1.2)
+                    continue
                 self._click(game, dept)
                 time.sleep(2.0)
             snapshot = self._snapshot(game)
             if snapshot is None:
-                return False
+                time.sleep(1.0)
+                continue
             image, lines = snapshot
             height = image.size[1]
             cat = None
@@ -310,7 +446,8 @@ class QuartermasterRunner:
         time.sleep(0.5)
 
     def _find_item_scrolling(self, game, name: str):
-        snapshot = self._snapshot(game)
+        # 物品名是小字，fast OCR 容易漏识别，这里用完整 OCR。
+        snapshot = self._snapshot(game, fast=False)
         if snapshot is None:
             return None
         image, lines = snapshot
@@ -318,7 +455,7 @@ class QuartermasterRunner:
         self._scroll_to_top(game, size)
         last_text = None
         for _page in range(9):
-            snapshot = self._snapshot(game)
+            snapshot = self._snapshot(game, fast=False)
             if snapshot is None:
                 break
             image, lines = snapshot
@@ -400,6 +537,22 @@ class QuartermasterRunner:
             if button is not None:
                 return button
         return None
+
+    def _wait_detail_button(
+        self, game, label: str = "兑换", timeout: float = 6.0
+    ):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            snapshot = self._snapshot(game, fast=False)
+            if snapshot is None:
+                time.sleep(0.8)
+                continue
+            image, lines = snapshot
+            button = self._detail_button(lines, image.size)
+            if button is not None and label in normalize(button.text):
+                return button, snapshot
+            time.sleep(0.8)
+        return None, None
 
     @staticmethod
     def _is_material_list(text: str) -> bool:
@@ -826,14 +979,10 @@ class QuartermasterRunner:
             self._save_fail(game, name)
             self._record(account_key, item, target, "material_fail")
             return {"item": name, "ok": False, "skipped": "material_fail"}
-        snapshot = self._snapshot(game)
-        if snapshot is None:
-            self._save_fail(game, name)
-            return {"item": name, "ok": False, "error": "补齐后 OCR 失败"}
-        image, lines = snapshot
-        size = image.size
-        button = self._detail_button(lines, size)
-        if button is None or "兑换" not in normalize(button.text):
+        button, _snapshot = self._wait_detail_button(
+            game, "兑换", timeout=6.0
+        )
+        if button is None:
             self._save_fail(game, name)
             self._record(account_key, item, target, "exchange_button_missing")
             return {
@@ -923,5 +1072,6 @@ class QuartermasterRunner:
                 results.append(
                     {"item": item.get("name"), "ok": False, "error": str(exc)}
                 )
+        self._save_wait_times(account_key, results)
         self.log(f"[quartermaster] 本轮结果: {results}")
         return results
