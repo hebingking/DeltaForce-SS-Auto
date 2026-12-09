@@ -168,21 +168,65 @@ class Workshop:
             time.sleep(1.0)
         return False
 
+    @staticmethod
+    def _is_menu_or_lobby(text: str) -> bool:
+        return any(
+            word in text
+            for word in (
+                "客服",
+                "退出游戏",
+                "进入特勤处",
+                "烽火地带",
+                "全面战场",
+                "黑潮爆破",
+                "黑鹰坠落",
+            )
+        )
+
+    def _enter_teqin_from_menu(self, game, lines) -> bool:
+        enter = find_line(lines, "进入特勤处")
+        if enter is None:
+            return False
+        self.log(
+            f"[craft] 点击「进入特勤处」返回 @({enter.cx:.0f},{enter.cy:.0f})"
+        )
+        winutil.click_client(game.hwnd, enter.cx, enter.cy)
+        return self._wait_for_teqin(game, 7)
+
     def _back_to_teqin(self, game) -> None:
         snapshot = self._snapshot(game)
         if snapshot is not None:
             image, lines = snapshot
+            text = self._text(lines)
             if (
                 len(self._labels(lines, image.size)) >= 3
-                and "清单" not in self._text(lines)
+                and "清单" not in text
             ):
+                return
+            if self._is_menu_or_lobby(text):
+                self.log("[craft] 已在大厅/ESC菜单，停止 ESC")
+                if self._enter_teqin_from_menu(game, lines):
+                    return
+                self.log("[craft] 警告：大厅/ESC 菜单未能自动进入特勤处")
                 return
         winutil.press_key("escape")
         if self._wait_for_teqin(game, 7):
             return
-        winutil.press_key("escape")
-        if self._wait_for_teqin(game, 7):
-            return
+        snapshot = self._snapshot(game)
+        if snapshot is not None:
+            image, lines = snapshot
+            text = self._text(lines)
+            if self._is_menu_or_lobby(text):
+                self.log("[craft] 出现大厅/ESC菜单，停止 ESC，尝试进入特勤处")
+                if self._enter_teqin_from_menu(game, lines):
+                    return
+                self.log("[craft] 警告：ESC 后停在大厅/菜单")
+                return
+            if self._is_craft_page(lines) or "清单" in text:
+                self.log("[craft] 仍在制作面板，再按一次 ESC")
+                winutil.press_key("escape")
+                if self._wait_for_teqin(game, 7):
+                    return
         self.log("[craft] 警告：ESC 后没有回到特勤处页面")
 
     def _open_station(self, game, station: str) -> str:

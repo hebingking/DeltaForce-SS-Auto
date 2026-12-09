@@ -54,6 +54,7 @@
   "exchange": {
     "enabled": true,
     "min_discount_percent": 20,
+    "start_delay_seconds": 10,
     "items": [
       "5.45x39mm BT",
       ".45 ACP RIP",
@@ -79,7 +80,8 @@
     "activity": 90,
     "lobby": 90,
     "teqin": 60,
-    "wegame_login": 90
+    "wegame_login": 90,
+    "uid": 150
   },
   "poll": {
     "interval": 2.0

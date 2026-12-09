@@ -92,6 +92,7 @@ VK = {
     "backspace": 0x08,
     "delete": 0x2E,
     "control": 0x11,
+    "shift": 0x10,
     "f4": 0x73,
     "alt": 0xA4,
 }
@@ -167,6 +168,34 @@ def find_window(exe_hint: str = "", title_contains: str = "") -> WindowInfo | No
     return None
 
 
+def is_process_running(exe_hint: str) -> bool:
+    exe_hint = (exe_hint or "").lower()
+    if not exe_hint:
+        return False
+    psapi = ctypes.windll.psapi
+    psapi.EnumProcesses.argtypes = [
+        ctypes.POINTER(wt.DWORD),
+        wt.DWORD,
+        ctypes.POINTER(wt.DWORD),
+    ]
+    psapi.EnumProcesses.restype = wt.BOOL
+    processes = (wt.DWORD * 4096)()
+    needed = wt.DWORD()
+    if not psapi.EnumProcesses(
+        processes, ctypes.sizeof(processes), ctypes.byref(needed)
+    ):
+        return False
+    count = needed.value // ctypes.sizeof(wt.DWORD)
+    for index in range(min(count, len(processes))):
+        pid = int(processes[index])
+        if not pid:
+            continue
+        path = _get_exe_path(pid).lower()
+        if path and exe_hint in path:
+            return True
+    return False
+
+
 def close_window(hwnd: int) -> bool:
     return bool(user32.PostMessageW(hwnd, 0x0010, 0, 0))
 
@@ -237,6 +266,20 @@ def _make_key(vk: int, up: bool) -> INPUT:
     return INPUT(INPUT_KEYBOARD, union)
 
 
+def _make_vk_key(vk: int, up: bool) -> INPUT:
+    flags = KEYEVENTF_KEYUP if up else 0
+    union = _INPUTUNION(ki=KEYBDINPUT(vk, 0, flags, 0, 0))
+    return INPUT(INPUT_KEYBOARD, union)
+
+
+def _vk_down(vk: int) -> None:
+    _send_inputs(_make_vk_key(vk, False))
+
+
+def _vk_up(vk: int) -> None:
+    _send_inputs(_make_vk_key(vk, True))
+
+
 def _key_down(vk: int) -> None:
     _send_inputs(_make_key(vk, False))
 
@@ -305,6 +348,27 @@ def type_text_unicode(text: str) -> None:
             _send_inputs(INPUT(INPUT_KEYBOARD, down))
             _send_inputs(INPUT(INPUT_KEYBOARD, up))
             time.sleep(0.01)
+
+
+def type_text_keys(text: str, interval: float = 0.1) -> None:
+    """按真实键盘扫描码逐字输入；密码框只认真实按键时使用。"""
+    for char in text:
+        scan = user32.VkKeyScanW(ord(char))
+        if scan == -1:
+            type_text_unicode(char)
+            continue
+        vk = scan & 0xFF
+        shift = bool(scan & 0x100)
+        if shift:
+            _vk_down(VK["shift"])
+            time.sleep(0.02)
+        _vk_down(vk)
+        time.sleep(0.03)
+        _vk_up(vk)
+        if shift:
+            time.sleep(0.02)
+            _vk_up(VK["shift"])
+        time.sleep(interval)
 
 
 def set_clipboard_text(text: str) -> None:

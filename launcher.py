@@ -67,6 +67,7 @@ class Launcher:
                 self.log(f"[launcher] 领取/制作流程失败: {exc}")
             time.sleep(1.5)
         cancel.check()
+        self._ensure_teqin_page(game, "读取倒计时")
         result = self.reader.read(game)
         cancel.check()
         self.log(
@@ -160,6 +161,7 @@ class Launcher:
             else:
                 self.log("[launcher] 制造功能未启用，仅读取倒计时")
             cancel.check()
+            self._ensure_teqin_page(game, "读取倒计时")
             result = self.reader.read(game)
             cancel.check()
             self.log(
@@ -221,6 +223,20 @@ class Launcher:
                 "quartermaster": "skipped",
                 "skipped": "no_work",
             }
+        delay = float(
+            self.config.get("exchange", {}).get("start_delay_seconds", 10)
+            or 0
+        )
+        if delay > 0 and self._find_game() is None:
+            self.log(
+                f"[launcher] 兑换阶段启动前等待 {delay:g} 秒，"
+                f"等游戏完全退出"
+            )
+            self._wait_game_process_exit(15)
+            deadline = time.time() + delay
+            while time.time() < deadline:
+                cancel.check()
+                time.sleep(min(0.5, max(0.0, deadline - time.time())))
         game = self._prepare_game(account)
         results: dict = {}
         # 兑换前补制造：有闲置工位就领取/制作，全部生产中会快速跳过
@@ -328,16 +344,24 @@ class Launcher:
         if not account:
             return
         expected = self._expected_uid(account)
-        deadline = time.time() + 90
+        timeout = float(
+            self.config.get("timeouts", {}).get("uid", 150) or 150
+        )
+        deadline = time.time() + timeout
+        image = None
+        lines: list = []
+        space_hits = 0
+        last_space = 0.0
         while time.time() < deadline:
             cancel.check()
             try:
-                _image, lines = self.reader.ocr(game)
+                image, lines = self.reader.ocr(game)
             except Exception:
                 time.sleep(2)
                 continue
             text = "".join(normalize(line.text) for line in lines)
             if any(keyword in text for keyword in LOGIN_KEYWORDS):
+                self._dump_game_page(game, "uid_login", lines)
                 raise LaunchError(
                     f"{account['label']} 处于登录/验证界面，已中止（需要你手动登录）"
                 )
@@ -347,6 +371,7 @@ class Launcher:
                     self.log(
                         f"[account] UID 不匹配：期望 {expected}，实际 {uid}"
                     )
+                    self._dump_game_page(game, "uid_mismatch", lines)
                     self._clear_wegame_session()
                     self._quit_game(game)
                     raise LaunchError(
@@ -355,6 +380,25 @@ class Launcher:
                 if not expected:
                     store = AccountStore()
                     uids = store.load_uids()
+                    other = next(
+                        (
+                            key
+                            for key, value in uids.items()
+                            if key != account["key"] and value == uid
+                        ),
+                        None,
+                    )
+                    if other:
+                        self.log(
+                            f"[account] UID {uid} 已属于账号 {other}，"
+                            f"拒绝记录给 {account['label']}"
+                        )
+                        self._dump_game_page(game, "uid_conflict", lines)
+                        self._quit_game(game)
+                        raise LaunchError(
+                            f"账号切换校验失败：UID {uid} 已属于其他账号，"
+                            f"不会把它记录为 {account['label']}"
+                        )
                     uids[account["key"]] = uid
                     store.save_uids(uids)
                     self.log(
@@ -364,9 +408,43 @@ class Launcher:
                     f"[account] {account['label']} UID {uid} 校验通过"
                 )
                 return
+            if (
+                image is not None
+                and space_hits < 3
+                and time.time() - last_space > 6
+            ):
+                hint = find_line(
+                    lines,
+                    "继续",
+                    min_score=0.55,
+                    y_min=image.size[1] * 0.92,
+                    x_min=image.size[0] * 0.3,
+                    x_max=image.size[0] * 0.7,
+                )
+                if hint is not None:
+                    self.log("[account] UID 等待：底部出现「继续」→ 按空格")
+                    winutil.press_key("space")
+                    space_hits += 1
+                    last_space = time.time()
+                    time.sleep(3)
+                    continue
             time.sleep(2)
+        self._dump_game_page(game, "uid_timeout", lines)
         self._quit_game(game)
         raise LaunchError(f"等待 {account['label']} UID 超时，已退出游戏")
+
+    def _wait_game_process_exit(self, timeout: float = 15.0) -> bool:
+        hint = str(self.config.get("game_process_hint") or "")
+        if not hint:
+            return True
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            cancel.check()
+            if not winutil.is_process_running(hint):
+                return True
+            time.sleep(0.5)
+        self.log("[launcher] 游戏进程仍未完全退出")
+        return False
 
     def _quit_game(self, game: winutil.WindowInfo, reason: str = "读取完成") -> None:
         self.log(f"[launcher] {reason}，退出游戏")
@@ -382,6 +460,7 @@ class Launcher:
         retried = False
         while time.time() - started < 15:
             if self._find_game() is None:
+                self._wait_game_process_exit(10)
                 self.log("[launcher] 游戏已退出")
                 return
             if not retried and time.time() - started > 6:
@@ -394,6 +473,7 @@ class Launcher:
                 except Exception:
                     pass
             time.sleep(1)
+        self._wait_game_process_exit(5)
         self.log("[launcher] 等待游戏退出超时")
 
     def _find_game(self) -> winutil.WindowInfo | None:
@@ -701,13 +781,44 @@ class Launcher:
                 )
             x = empty.cx
             y = empty.cy
-            self.log(f"[account] 填入本地保存的密码（QQ {target}）")
+            self.log(f"[account] 逐字输入本地密码（QQ {target}）")
             winutil.click_client(login.hwnd, x, y)
             time.sleep(0.2)
             winutil.press_ctrl("a")
             time.sleep(0.1)
-            winutil.type_text_unicode(password)
-            time.sleep(0.4)
+            winutil.type_text_keys(password)
+            time.sleep(0.6)
+            _image, verify_lines = self.reader.ocr(login, fast=False)
+            still_empty = find_line(
+                verify_lines,
+                "请输入密码",
+                y_min=height * 0.6,
+                y_max=height * 0.78,
+            )
+            if still_empty is not None:
+                self.log("[account] 密码框仍为空，放慢重试逐字输入")
+                winutil.click_client(login.hwnd, x, y)
+                time.sleep(0.2)
+                winutil.press_ctrl("a")
+                time.sleep(0.1)
+                winutil.type_text_keys(password, interval=0.15)
+                time.sleep(0.6)
+                _image, verify_lines = self.reader.ocr(login, fast=False)
+                still_empty = find_line(
+                    verify_lines,
+                    "请输入密码",
+                    y_min=height * 0.6,
+                    y_max=height * 0.78,
+                )
+                if still_empty is not None:
+                    self._dump_login_fail(
+                        "login_password_not_filled", login, verify_lines
+                    )
+                    raise LaunchError(
+                        "WeGame 密码框未接收到输入，"
+                        "请检查键盘布局或手动登录一次"
+                    )
+            self.log("[account] 密码已逐字输入")
         else:
             self.log(
                 f"[account] WeGame 已记住 QQ {target} 的密码，不覆盖"
@@ -1317,13 +1428,35 @@ class Launcher:
         )
         return pool[-1]
 
+    @staticmethod
+    def _account_specific_matches(account: dict) -> list[str]:
+        matches = [str(m) for m in account.get("matches", []) if str(m)]
+        if account.get("wegame_account") and account.get("switch") in (
+            "auto",
+            "wegame",
+        ):
+            generic = {"qq", "微信", "wechat", "wx", "weixin"}
+            return [
+                match
+                for match in matches
+                if normalize(match).lower() not in generic
+            ]
+        return matches
+
     def _line_matches_account(self, line, account: dict) -> bool:
         norm = normalize(line.text).lower()
-        for value in (
-            account.get("key"),
-            account.get("label"),
-            *account.get("matches", []),
+        if account.get("wegame_account") and account.get("switch") in (
+            "auto",
+            "wegame",
         ):
+            values = self._account_specific_matches(account)
+        else:
+            values = [
+                account.get("key"),
+                account.get("label"),
+                *account.get("matches", []),
+            ]
+        for value in values:
             if value and normalize(str(value)).lower() in norm:
                 return True
         return False
@@ -1386,6 +1519,9 @@ class Launcher:
         """
         width, height = size
         candidates = []
+        matches = self._account_specific_matches(account)
+        if not matches:
+            return []
         for line in lines:
             norm = normalize(line.text)
             if not norm:
@@ -1394,7 +1530,7 @@ class Launcher:
                 continue
             if not (height * 0.35 < line.cy < start.cy - height * 0.01):
                 continue
-            if not any(match in norm for match in account["matches"]):
+            if not any(match in norm for match in matches):
                 continue
             in_name_column = width * 0.58 <= line.cx <= width * 0.72
             candidates.append((in_name_column, line.score, line.cx, line))
@@ -1692,6 +1828,32 @@ class Launcher:
         start = find_line(lines, "开始游戏", y_max=height * 0.2)
         return nav is not None and start is not None
 
+    def _switch_to_fire_mode(self, game, lines, size) -> bool:
+        """模式选择页：确保选中的是「烽火地带」，否则先点它。"""
+        width, height = size
+        go = find_line(lines, "前往游玩")
+        fire = find_line(
+            lines, "烽火地带", min_score=0.6, y_min=height * 0.8
+        )
+        if fire is not None:
+            if go is not None and abs(go.cx - fire.cx) <= width * 0.22:
+                return False
+            self.log("[launcher] 当前不是烽火地带，点击「烽火地带」切换模式")
+            self._click(game, fire)
+            time.sleep(1.5)
+            return True
+        if go is not None and go.cx >= width * 0.35:
+            x = width * 0.11
+            y = go.cy
+            self.log(
+                f"[launcher] 未识别到「烽火地带」标签，"
+                f"点击第一张模式卡 @({x:.0f},{y:.0f})"
+            )
+            winutil.click_client(game.hwnd, x, y)
+            time.sleep(1.5)
+            return True
+        return False
+
     def _drive_to_teqin(
         self, game: winutil.WindowInfo, timeout: float | None = None
     ) -> None:
@@ -1712,6 +1874,9 @@ class Launcher:
 
         go_clicks = 0
         last_go = 0.0
+        mode_clicks = 0
+        last_mode = 0.0
+        enter_game_clicks = 0
         space_hits = 0
         last_space = 0.0
         last_tab = 0.0
@@ -1742,6 +1907,26 @@ class Launcher:
                     self._click(game, tab)
                     time.sleep(2.5)
                     continue
+
+            detail_enter = find_line(lines, "进入游戏", min_score=0.7)
+            if detail_enter is not None and enter_game_clicks < 2:
+                self.log(
+                    f"[launcher] 模式详情弹窗，点击「进入游戏」"
+                    f"@({detail_enter.cx:.0f},{detail_enter.cy:.0f})"
+                )
+                self._click(game, detail_enter)
+                enter_game_clicks += 1
+                time.sleep(3)
+                continue
+
+            if (
+                mode_clicks < 3
+                and time.time() - last_mode > 4
+                and self._switch_to_fire_mode(game, lines, size)
+            ):
+                mode_clicks += 1
+                last_mode = time.time()
+                continue
 
             go = find_line(lines, "前往游玩")
             if go is not None and time.time() - last_go > 15 and go_clicks < 3:
@@ -1817,7 +2002,7 @@ class Launcher:
 
         raise LaunchError("等待进入大厅/特勤处超时")
 
-    def _dump_game_page(self, game, tag: str) -> None:
+    def _dump_game_page(self, game, tag: str, lines=None) -> None:
         try:
             out_dir = BASE_DIR / "logs" / "debug" / "fail"
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -1831,6 +2016,18 @@ class Launcher:
                 )
             except Exception:
                 pass
+            if lines:
+                (out_dir / f"{tag}_{stamp}.txt").write_text(
+                    "\n".join(
+                        f"{normalize(line.text)!r}\t"
+                        f"cx={line.cx:.1f}\tcy={line.cy:.1f}\t"
+                        f"score={line.score:.2f}"
+                        for line in sorted(
+                            lines, key=lambda item: (item.cy, item.cx)
+                        )
+                    ),
+                    encoding="utf-8",
+                )
             self.log(f"[launcher] 游戏现场已保存: {out_dir / f'{tag}_{stamp}.png'}")
         except Exception as exc:
             self.log(f"[launcher] 保存游戏现场失败: {exc}")
@@ -1868,5 +2065,61 @@ class Launcher:
                     ):
                         return True
                     time.sleep(0.8)
+        if size is not None and lines:
+            enter = find_line(
+                lines, "进入特勤处", y_min=size[1] * 0.65
+            )
+            if enter is not None:
+                self.log(f"[launcher] {stage}前点击「进入特勤处」")
+                self._click(game, enter)
+                deadline = time.time() + 8
+                while time.time() < deadline:
+                    size, lines = self._ocr(game)
+                    if (
+                        size is not None
+                        and lines
+                        and self._is_teqin_page(lines, size[1])
+                    ):
+                        return True
+                    time.sleep(0.8)
+        if size is not None and lines:
+            text = self._text(lines)
+            if (
+                "前往游玩" not in text
+                and any(
+                    word in text
+                    for word in (
+                        "烽火地带",
+                        "全面战场",
+                        "黑潮爆破",
+                        "黑鹰坠落",
+                    )
+                )
+                and "客服" not in text
+                and "退出游戏" not in text
+            ):
+                self.log(
+                    f"[launcher] {stage}前在大厅，按一次 ESC 打开菜单"
+                )
+                winutil.press_key("escape")
+                time.sleep(1.2)
+                size, lines = self._ocr(game)
+                if size is not None and lines:
+                    enter = find_line(
+                        lines, "进入特勤处", y_min=size[1] * 0.3
+                    )
+                    if enter is not None:
+                        self.log(f"[launcher] {stage}前点击「进入特勤处」")
+                        self._click(game, enter)
+                        deadline = time.time() + 8
+                        while time.time() < deadline:
+                            size, lines = self._ocr(game)
+                            if (
+                                size is not None
+                                and lines
+                                and self._is_teqin_page(lines, size[1])
+                            ):
+                                return True
+                            time.sleep(0.8)
         self.log(f"[launcher] {stage}前页面不是特勤处，尝试重新进入")
         return self._recover_exchange_page(game)
