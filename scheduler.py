@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -42,12 +43,17 @@ class ScheduleManager:
         self.points: list[dict] = []
         self.qm_points: list[dict] = []
         self._accounts_dirty = False
+        self._shutdown_at: datetime | None = None
+        self._shutdown_timer: threading.Timer | None = None
+        self._shutdown_pending = False
+        self._shutdown_os_active = False
 
     def start(self) -> None:
         self.scheduler.start()
         self._restore()
 
     def shutdown(self) -> None:
+        self.cancel_shutdown(quiet=True)
         try:
             self.scheduler.shutdown(wait=False)
         except Exception:
@@ -156,6 +162,7 @@ class ScheduleManager:
         phase: str = "normal",
     ) -> None:
         mode = "per_account"
+        os_countdown_cancelled = False
         with self._lock:
             if self._busy:
                 self._pending.append(
@@ -164,6 +171,16 @@ class ScheduleManager:
                 self.log("[sched] 流程忙，本次已加入排队")
                 return
             self._busy = True
+            if self._shutdown_os_active:
+                self._shutdown_os_active = False
+                self._shutdown_pending = True
+                os_countdown_cancelled = True
+        if os_countdown_cancelled:
+            self._run_shutdown_cmd(["/a"])
+            self.log(
+                "[shutdown] 流程开始，已撤回系统关机倒计时，"
+                "结束后再关机"
+            )
         self.log(f"[sched] 执行流程（{reason}，模式 {mode}）")
         cancel.reset()
         completed_any = False
@@ -199,32 +216,40 @@ class ScheduleManager:
                 "[sched] 本次账号: "
                 + "、".join(a["label"] for a in accounts)
             )
-            points: list[dict] = []
+            full_run = self._full_run_allowed(account_keys)
+            if full_run:
+                self.log(
+                    "[sched] 与其它账号排程间隔超过阈值，本次合并执行"
+                    "制造+子弹+军需处（同一游戏会话）"
+                )
             results: dict[str, dict] = {}
-            updated_keys: set[str] = set()
+            full_done: set[str] = set()
             for account in accounts:
                 cancel.check()
                 try:
-                    result = self.launcher.run(account)
+                    on_read = (
+                        lambda result, acc=account: self._schedule_from_result(
+                            acc, result
+                        )
+                    )
+                    if full_run:
+                        result = self.launcher.run_full(
+                            account, on_read=on_read
+                        )
+                    else:
+                        result = self.launcher.run(
+                            account, on_read=on_read
+                        )
                     completed_any = True
                     results[account["key"]] = result
-                    captured = datetime.fromisoformat(result["captured_at"])
-                    new_points = compute_schedule(
-                        captured,
-                        result["timers"],
-                        self.config["rule"]["group_threshold_minutes"],
-                        self.config["rule"]["buffer_seconds"],
-                    )
-                    for point in new_points:
-                        point["account"] = account["key"]
-                        point["label"] = account["label"]
-                    points.extend(new_points)
-                    if new_points:
-                        updated_keys.add(account["key"])
-                    else:
+                    if full_run:
+                        full_done.add(account["key"])
+                        self._handle_qm_restock(
+                            account, result.get("quartermaster")
+                        )
                         self.log(
-                            f"[sched] {account['label']} 未生成新排程，"
-                            f"保留原排程"
+                            f"[sched] {account['label']} 完整流程"
+                            f"（制造+兑换）完成"
                         )
                 except RunCancelled:
                     raise
@@ -234,26 +259,11 @@ class ScheduleManager:
                         f"{account['label']} 流程失败", str(exc), error=True
                     )
 
-            self.mode = "per_account"
-            if not updated_keys:
-                self.log(
-                    "[sched] 本次没有账号生成新排程，保留原排程"
-                )
-                self._save()
-            else:
-                keys = updated_keys
-                kept = [
-                    p
-                    for p in self.points
-                    if p.get("account") not in keys
-                    and not (
-                        set(p.get("accounts") or []) & keys
-                    )
-                ]
-                self.set_points(kept + points, "per_account")
-
             exchange_accounts = [
-                a for a in accounts if self.launcher.has_exchange(a)
+                a
+                for a in accounts
+                if self.launcher.has_exchange(a)
+                and a["key"] not in full_done
             ]
             for account in exchange_accounts:
                 cancel.check()
@@ -321,14 +331,23 @@ class ScheduleManager:
                     self.log(f"[sched] 关闭 WeGame 失败: {exc}")
             cancel.reset()
             dirty = False
+            trigger_shutdown = False
             with self._lock:
                 self._busy = False
                 if self._accounts_dirty:
                     self._accounts_dirty = False
                     dirty = True
+                if self._shutdown_pending:
+                    self._shutdown_pending = False
+                    self._shutdown_at = None
+                    self._pending.clear()
+                    trigger_shutdown = True
             if dirty:
                 self._prune_missing_accounts()
-            self._drain_pending()
+            if trigger_shutdown:
+                self._trigger_shutdown("流程结束后")
+            else:
+                self._drain_pending()
 
     def _selected_accounts(self, account_keys):
         accounts = get_accounts(self.config)
@@ -336,6 +355,80 @@ class ScheduleManager:
             wanted = set(account_keys)
             accounts = [a for a in accounts if a["key"] in wanted]
         return accounts
+
+    def _schedule_from_result(self, account: dict, result: dict) -> None:
+        """OCR 读到倒计时后立即更新该账号排程，不用等整轮流程结束。"""
+        try:
+            captured = datetime.fromisoformat(result["captured_at"])
+            rule = self.config.get("rule", {}) or {}
+            wait_seconds = float(
+                rule.get("inline_wait_seconds", 180) or 0
+            )
+            new_points = compute_schedule(
+                captured,
+                result["timers"],
+                rule.get("buffer_seconds", 60),
+                rule.get("lead_seconds", 60),
+                wait_seconds / 60,
+            )
+            now = datetime.now()
+            new_points = [
+                point
+                for point in new_points
+                if datetime.fromisoformat(point["at"]) > now
+            ]
+            if not new_points:
+                self.log(
+                    f"[sched] {account['label']} 未生成新排程，保留原排程"
+                )
+                return
+            for point in new_points:
+                point["account"] = account["key"]
+                point["label"] = account["label"]
+            key = account["key"]
+            kept = [
+                point
+                for point in self.points
+                if point.get("account") != key
+                and not (set(point.get("accounts") or []) & {key})
+            ]
+            self.set_points(kept + new_points, "per_account")
+            self.log(
+                f"[sched] {account['label']} 排程已更新: "
+                + "、".join(
+                    f"{point['at'][11:16]} {point['anchor']}"
+                    for point in new_points
+                )
+            )
+        except Exception as exc:
+            self.log(f"[sched] 更新排程失败: {exc}")
+
+    def _full_run_allowed(self, account_keys) -> bool:
+        """单账号排程且其它账号在阈值内没有排程时，允许同会话合并兑换。"""
+        rule = self.config.get("rule", {}) or {}
+        try:
+            threshold = float(rule.get("full_run_gap_minutes", 10) or 0)
+        except (TypeError, ValueError):
+            threshold = 10.0
+        if threshold <= 0:
+            return False
+        keys = sorted({str(key) for key in (account_keys or []) if key})
+        if len(keys) != 1:
+            return False
+        own = set(keys)
+        now = datetime.now()
+        window = timedelta(minutes=threshold)
+        for point in list(self.points) + list(self.qm_points):
+            other = set(self._point_keys(point)) - own
+            if not other:
+                continue
+            try:
+                at = datetime.fromisoformat(point["at"])
+            except Exception:
+                continue
+            if now < at <= now + window:
+                return False
+        return True
 
     def _run_exchange_only_phase(self, reason: str, account_keys) -> bool:
         self.log(f"[sched] 执行仅兑换（{reason}）")
@@ -407,34 +500,21 @@ class ScheduleManager:
             "[sched] 本次仅制造领取账号: "
             + "、".join(a["label"] for a in accounts)
         )
-        points: list[dict] = []
         results: dict[str, dict] = {}
-        updated_keys: set[str] = set()
         done_labels: list[str] = []
         for account in accounts:
             cancel.check()
             try:
-                result = self.launcher.run_craft(account)
+                on_read = (
+                    lambda result, acc=account: self._schedule_from_result(
+                        acc, result
+                    )
+                )
+                result = self.launcher.run_craft(
+                    account, on_read=on_read
+                )
                 done_labels.append(account["label"])
                 results[account["key"]] = result
-                captured = datetime.fromisoformat(result["captured_at"])
-                new_points = compute_schedule(
-                    captured,
-                    result["timers"],
-                    self.config["rule"]["group_threshold_minutes"],
-                    self.config["rule"]["buffer_seconds"],
-                )
-                for point in new_points:
-                    point["account"] = account["key"]
-                    point["label"] = account["label"]
-                points.extend(new_points)
-                if new_points:
-                    updated_keys.add(account["key"])
-                else:
-                    self.log(
-                        f"[sched] {account['label']} 未生成新排程，"
-                        f"保留原排程"
-                    )
                 self.log(f"[sched] {account['label']} 仅制造领取完成")
             except RunCancelled:
                 raise
@@ -447,22 +527,6 @@ class ScheduleManager:
                     str(exc),
                     error=True,
                 )
-        if not updated_keys:
-            self.log(
-                "[sched] 本次仅制造领取没有生成新排程，保留原排程"
-            )
-            self._save()
-        else:
-            keys = updated_keys
-            kept = [
-                p
-                for p in self.points
-                if p.get("account") not in keys
-                and not (
-                    set(p.get("accounts") or []) & keys
-                )
-            ]
-            self.set_points(kept + points, "per_account")
         if done_labels:
             parts: list[str] = []
             for account in accounts:
@@ -862,6 +926,101 @@ class ScheduleManager:
             f"[sched] 锁屏状态，{minutes} 分钟后重试"
             f"（第 {self._lock_retries}/{max_retries} 次）"
         )
+
+    @staticmethod
+    def _run_shutdown_cmd(args: list[str]) -> tuple[bool, str]:
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            result = subprocess.run(
+                ["shutdown", *args],
+                capture_output=True,
+                text=True,
+                encoding="mbcs",
+                errors="replace",
+                creationflags=creationflags,
+            )
+            detail = (result.stderr or result.stdout or "").strip()
+            return result.returncode == 0, detail
+        except Exception as exc:
+            return False, str(exc)
+
+    def set_shutdown_at(self, at: datetime) -> None:
+        self.cancel_shutdown(quiet=True)
+        with self._lock:
+            self._shutdown_at = at
+        delay = max(0.0, (at - datetime.now()).total_seconds())
+        timer = threading.Timer(delay, self._on_shutdown_timer)
+        timer.daemon = True
+        self._shutdown_timer = timer
+        timer.start()
+        self.log(f"[shutdown] 已安排 {at:%Y-%m-%d %H:%M:%S} 关机")
+
+    def cancel_shutdown(self, quiet: bool = False) -> None:
+        with self._lock:
+            timer = self._shutdown_timer
+            self._shutdown_timer = None
+            self._shutdown_at = None
+            had_pending = self._shutdown_pending
+            os_active = self._shutdown_os_active
+            self._shutdown_pending = False
+            self._shutdown_os_active = False
+        if timer is not None:
+            timer.cancel()
+        if os_active:
+            self._run_shutdown_cmd(["/a"])
+        if not quiet and (timer is not None or had_pending or os_active):
+            self.log("[shutdown] 已取消定时关机")
+
+    def shutdown_status(self) -> dict:
+        with self._lock:
+            return {
+                "at": (
+                    self._shutdown_at.isoformat(timespec="seconds")
+                    if self._shutdown_at
+                    else None
+                ),
+                "pending": self._shutdown_pending,
+                "os_active": self._shutdown_os_active,
+            }
+
+    def _on_shutdown_timer(self) -> None:
+        with self._lock:
+            self._shutdown_timer = None
+        self._trigger_shutdown("到点")
+
+    def _trigger_shutdown(self, reason: str) -> bool:
+        busy = False
+        ok = False
+        detail = ""
+        with self._lock:
+            if self._busy:
+                self._shutdown_pending = True
+                busy = True
+            else:
+                self._shutdown_os_active = True
+                ok, detail = self._run_shutdown_cmd(
+                    ["/s", "/f", "/t", "60", "/c", "orc-sjz 定时关机"]
+                )
+                if not ok:
+                    self._shutdown_os_active = False
+                    self._shutdown_at = None
+        if busy:
+            self.log(
+                "[shutdown] 到点时有流程在运行，等流程结束后关机"
+            )
+            self.notify("定时关机", "流程运行中，结束后将关机")
+            return False
+        if ok:
+            self.log(
+                f"[shutdown] 已触发系统关机（{reason}），60 秒后关闭"
+            )
+            self.notify("定时关机", "60 秒后关闭电脑，可在界面取消")
+            return True
+        self.log(f"[shutdown] 触发关机失败: {detail}")
+        self.notify(
+            "定时关机失败", detail or "shutdown 命令执行失败", error=True
+        )
+        return False
 
     def next_points_text(self) -> str:
         header = "模式：QQ/微信独立排程"

@@ -48,7 +48,7 @@ class Launcher:
         self.secrets = SecretStore()
         self.session_path = BASE_DIR / "wegame_session.json"
 
-    def run(self, account: dict | None = None) -> dict:
+    def run(self, account: dict | None = None, on_read=None) -> dict:
         label = account["label"] if account else "默认"
         self.log(
             "=" * 24
@@ -60,12 +60,13 @@ class Launcher:
         # 交易行子弹和军需处兑换已拆到独立的兑换阶段。
         if self.config.get("craft", {}).get("enabled", True):
             try:
-                self.workshop.run(game)
+                self.workshop.run(
+                    game, wait_seconds=self._inline_wait_seconds()
+                )
             except RunCancelled:
                 raise
             except Exception as exc:
                 self.log(f"[launcher] 领取/制作流程失败: {exc}")
-            time.sleep(1.5)
         cancel.check()
         self._ensure_teqin_page(game, "读取倒计时")
         result = self.reader.read(game)
@@ -77,9 +78,109 @@ class Launcher:
         if account:
             result["account"] = account["key"]
             result["account_label"] = account["label"]
+        if on_read is not None:
+            try:
+                on_read(result)
+            except Exception as exc:
+                self.log(f"[launcher] 更新排程失败: {exc}")
         if self.config.get("exit_game_after_read", True):
             self._quit_game(game)
         return result
+
+    def run_full(self, account: dict | None = None, on_read=None) -> dict:
+        """制造/领取 + 子弹兑换 + 军需处兑换 + 读取倒计时，同一游戏会话完成。"""
+        label = account["label"] if account else "默认"
+        account_key = account["key"] if account else ""
+        self.log(
+            "=" * 24
+            + f" 完整流程 {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        game = self._prepare_game(account)
+        craft_results: list[dict] = []
+        craft_error = ""
+        if self.config.get("craft", {}).get("enabled", True):
+            try:
+                craft_results = self.workshop.run(
+                    game, wait_seconds=self._inline_wait_seconds()
+                )
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                craft_error = str(exc)
+                self.log(f"[launcher] 领取/制作流程失败: {exc}")
+
+        exchange_result = "skipped"
+        pending: list[str] = []
+        if self.exchange_stage_enabled(account):
+            pending = self.exchange.pending_items(account_key)
+        if pending:
+            self.log(
+                "[launcher] 今日仍待兑换："
+                + "、".join(pending)
+                + "，进入交易行"
+            )
+            try:
+                exchange_result = self.exchange.run(game, account_key)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[launcher] 交易行兑换失败: {exc}")
+                exchange_result = str(exc)
+
+        quartermaster_result = "skipped"
+        qm_has_items = self.quartermaster_has_items(account)
+        if qm_has_items:
+            qm_waiting, qm_next = self.quartermaster.waiting_for_restock(
+                account_key
+            )
+            if qm_waiting:
+                self.log(
+                    f"[launcher] 军需处等待补货 {qm_next}，跳过本轮"
+                )
+            elif not self._ensure_teqin_page(game, "军需处"):
+                self.log("[launcher] 未能回到特勤处，跳过军需处")
+                quartermaster_result = "未能回到特勤处，跳过军需处"
+            else:
+                try:
+                    quartermaster_result = self.quartermaster.run(
+                        game, account_key
+                    )
+                except RunCancelled:
+                    raise
+                except Exception as exc:
+                    self.log(f"[launcher] 军需处兑换失败: {exc}")
+                    quartermaster_result = str(exc)
+
+        cancel.check()
+        self._ensure_teqin_page(game, "读取倒计时")
+        result = self.reader.read(game)
+        cancel.check()
+        self.log(
+            "[launcher] 读取结果: "
+            + json.dumps(result["timers"], ensure_ascii=False)
+        )
+        result["craft"] = craft_results
+        if craft_error:
+            result["craft_error"] = craft_error
+        result["exchange"] = exchange_result
+        result["quartermaster"] = quartermaster_result
+        if account:
+            result["account"] = account["key"]
+            result["account_label"] = account["label"]
+        if on_read is not None:
+            try:
+                on_read(result)
+            except Exception as exc:
+                self.log(f"[launcher] 更新排程失败: {exc}")
+        if self.config.get("exit_game_after_read", True):
+            self._quit_game(game)
+        return result
+
+    def _inline_wait_seconds(self) -> float:
+        return float(
+            self.config.get("rule", {}).get("inline_wait_seconds", 180) or 0
+        )
 
     def _prepare_game(self, account: dict | None):
         label = account["label"] if account else "默认"
@@ -138,7 +239,7 @@ class Launcher:
     def has_exchange(self, account: dict | None) -> bool:
         return self.exchange_stage_enabled(account) or self.quartermaster_stage_enabled(account)
 
-    def run_craft(self, account: dict | None = None) -> dict:
+    def run_craft(self, account: dict | None = None, on_read=None) -> dict:
         label = account["label"] if account else "默认"
         self.log(
             "=" * 24
@@ -150,7 +251,9 @@ class Launcher:
         try:
             if self.config.get("craft", {}).get("enabled", True):
                 try:
-                    craft_results = self.workshop.run(game)
+                    craft_results = self.workshop.run(
+                        game, wait_seconds=self._inline_wait_seconds()
+                    )
                     self.log(
                         f"[launcher] 制造领取结果: {craft_results}"
                     )
@@ -172,6 +275,11 @@ class Launcher:
             if account:
                 result["account"] = account["key"]
                 result["account_label"] = account["label"]
+            if on_read is not None:
+                try:
+                    on_read(result)
+                except Exception as exc:
+                    self.log(f"[launcher] 更新排程失败: {exc}")
             return result
         finally:
             try:
@@ -473,8 +581,120 @@ class Launcher:
                 except Exception:
                     pass
             time.sleep(1)
+        if self._force_end_game("窗口未关闭"):
+            self.log("[launcher] 游戏已退出（结束运行）")
+            return
         self._wait_game_process_exit(5)
         self.log("[launcher] 等待游戏退出超时")
+
+    def _force_end_game(self, reason: str = "") -> bool:
+        """游戏卡在退出中时，通过 WeGame 菜单「结束运行」强制结束。"""
+        label = f"（{reason}）" if reason else ""
+        self.log(f"[launcher] 尝试通过 WeGame「结束运行」退出游戏{label}")
+        window = self._find_main_window()
+        if window is None:
+            return self._kill_game_process(reason)
+        winutil.activate(window.hwnd)
+        size, lines = self._ocr(window)
+        points: list[tuple[float, float]] = []
+        if size is not None and lines:
+            width, height = size
+            anchor = find_line(
+                lines, "游戏退出中", min_score=0.6
+            ) or find_line(lines, "启动", min_score=0.85)
+            if anchor is not None:
+                points.append((anchor.right + width * 0.01, anchor.cy))
+            points.append((width * 0.975, height * 0.965))
+            points.append((width * 0.96, height * 0.95))
+        for px, py in points:
+            cancel.check()
+            winutil.click_client(window.hwnd, px, py)
+            time.sleep(1.0)
+            _size, menu_lines = self._ocr(window)
+            end = find_line(menu_lines, "结束运行", min_score=0.8)
+            if end is None:
+                winutil.press_key("escape")
+                time.sleep(0.4)
+                continue
+            self.log(
+                f"[launcher] 点击「结束运行」@({end.cx:.0f},{end.cy:.0f})"
+            )
+            winutil.click_client(window.hwnd, end.cx, end.cy)
+            self._confirm_wegame_exit(window)
+            if self._wait_game_process_exit(30):
+                return True
+            break
+        return self._kill_game_process(reason)
+
+    def _confirm_wegame_exit(self, window) -> bool:
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            cancel.check()
+            size, lines = self._ocr(window)
+            if size is not None and lines:
+                button = self._find_exit_confirm_button(lines, size)
+                if button is not None:
+                    self.log(
+                        f"[launcher] 点击「{normalize(button.text)}」"
+                        f"@({button.cx:.0f},{button.cy:.0f}) 确认退出"
+                    )
+                    winutil.click_client(
+                        window.hwnd, button.cx, button.cy
+                    )
+                    time.sleep(0.8)
+                    return True
+            time.sleep(0.6)
+        return False
+
+    @staticmethod
+    def _find_exit_confirm_button(lines, size):
+        width, height = size
+        labels = {"退出", "确定", "确认"}
+        for line in lines:
+            if (
+                normalize(line.text) in labels
+                and height * 0.4 <= line.cy <= height * 0.7
+                and width * 0.3 <= line.cx <= width * 0.7
+            ):
+                return line
+        for label in ("确定", "确认"):
+            hit = find_line(
+                lines,
+                label,
+                min_score=0.85,
+                y_min=height * 0.4,
+                y_max=height * 0.7,
+                x_min=width * 0.3,
+                x_max=width * 0.7,
+            )
+            if hit is not None:
+                return hit
+        return None
+
+    def _kill_game_process(self, reason: str = "") -> bool:
+        hint = str(self.config.get("game_process_hint") or "")
+        if not hint:
+            return False
+        name = Path(hint).name
+        if not name:
+            return False
+        self.log(f"[launcher] 结束运行无效，强制结束进程 {name}")
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", name],
+                capture_output=True,
+                text=True,
+                encoding="mbcs",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            self.log(f"[launcher] 强制结束进程失败: {exc}")
+            return False
+        if self._wait_game_process_exit(15):
+            self.log("[launcher] 游戏进程已强制结束")
+            return True
+        return False
 
     def _find_game(self) -> winutil.WindowInfo | None:
         return winutil.find_window(
@@ -587,10 +807,12 @@ class Launcher:
             if account.get("wegame_account") != qq:
                 continue
             try:
-                return self.secrets.get_password(account["key"])
+                password = self.secrets.get_password(account["key"])
             except SecretStoreError as exc:
                 self.log(f"[account] {account['label']} 本地密码读取失败: {exc}")
-                return None
+                continue
+            if password:
+                return password
         return None
 
     def _dump_login_fail(
@@ -1224,7 +1446,8 @@ class Launcher:
         mode = (account or {}).get("switch", "game")
         if account and mode == "wegame":
             self._ensure_wegame_account(account)
-            self._open_delta_flow(account, use_selector=False)
+            # 切完平台账号后仍要用无痕登录弹窗选具体游戏账号（如微信:晚安）
+            self._open_delta_flow(account, use_selector=True)
             return
         try:
             self._open_delta_flow(account, use_selector=True)
@@ -1235,9 +1458,11 @@ class Launcher:
                 or not account.get("wegame_account")
             ):
                 raise
-            self.log("[account] 游戏内账号选择失败，回退 WeGame 切换用户")
+            self.log(
+                "[account] 弹窗内不是要执行的账号，切换 WeGame 平台账号后重选"
+            )
             self._ensure_wegame_account(account, force=True)
-            self._open_delta_flow(account, use_selector=False)
+            self._open_delta_flow(account, use_selector=True)
 
     def _open_delta_flow(
         self, account: dict | None = None, use_selector: bool = True
@@ -1333,11 +1558,20 @@ class Launcher:
         use_selector: bool = True,
     ) -> bool:
         deadline = time.time() + timeout
+        force_tried = False
         while time.time() < deadline:
             cancel.check()
             size, lines = self._ocr(window)
             if not lines:
                 time.sleep(2)
+                continue
+            text = self._text(lines)
+            if not force_tried and "游戏退出中" in text:
+                force_tried = True
+                self.log(
+                    "[launcher] WeGame 显示「游戏退出中」，先结束运行"
+                )
+                self._force_end_game("游戏退出中")
                 continue
             width, height = size
             starts = [
@@ -1436,26 +1670,28 @@ class Launcher:
             "wegame",
         ):
             generic = {"qq", "微信", "wechat", "wx", "weixin"}
+            platform_qq = str(account.get("wegame_account") or "")
             return [
                 match
                 for match in matches
                 if normalize(match).lower() not in generic
+                and not (
+                    account.get("platform") == "wechat"
+                    and bool(platform_qq)
+                    and normalize(match) == normalize(platform_qq)
+                )
             ]
         return matches
 
     def _line_matches_account(self, line, account: dict) -> bool:
+        # 这里校验的是「启动」左侧底部的账号按钮（只显示 QQ/微信），
+        # 弹窗里的具体行由 _find_account_lines 用精确匹配判断。
         norm = normalize(line.text).lower()
-        if account.get("wegame_account") and account.get("switch") in (
-            "auto",
-            "wegame",
-        ):
-            values = self._account_specific_matches(account)
-        else:
-            values = [
-                account.get("key"),
-                account.get("label"),
-                *account.get("matches", []),
-            ]
+        values = [
+            account.get("key"),
+            account.get("label"),
+            *account.get("matches", []),
+        ]
         for value in values:
             if value and normalize(str(value)).lower() in norm:
                 return True
@@ -1543,11 +1779,23 @@ class Launcher:
         rows = self._find_account_lines(lines, account, start, size)
         return rows[0] if rows else None
 
-    def _account_click_points(self, target):
+    def _account_click_points(self, target, account: dict | None = None):
+        matches = self._account_specific_matches(account) if account else []
+        text = normalize(target.text)
+        match_x = target.cx
+        for match in matches:
+            norm_match = normalize(match)
+            if not norm_match or norm_match not in text:
+                continue
+            start = text.index(norm_match)
+            ratio = (start + len(norm_match) / 2) / max(1, len(text))
+            match_x = target.left + target.width * ratio
+            break
         points = [
-            (target.left + target.width * 0.5, target.cy),
-            (target.left + target.width * 0.35, target.cy),
-            (target.left + target.width * 0.7, target.cy),
+            (match_x, target.cy),
+            (match_x + target.width * 0.06, target.cy),
+            (match_x - target.width * 0.06, target.cy),
+            (target.left + target.width * 0.85, target.cy),
             (target.cx, target.cy),
         ]
         result = []
@@ -1669,6 +1917,7 @@ class Launcher:
         last_image = None
         last_lines: list = []
         popup_seen = False
+        absence_seen = False
         active_candidate = 0
         for attempt in range(3):
             click_x, click_y, label = candidates[active_candidate]
@@ -1694,6 +1943,39 @@ class Launcher:
 
             targets = self._find_account_lines(lines, account, start, size)
             if not targets:
+                saw_account_rows = any(
+                    "qq" in normalize(line.text).lower()
+                    or "微信" in normalize(line.text)
+                    for line in lines
+                )
+                switch_capable = bool(
+                    account.get("wegame_account")
+                    and account.get("switch") in ("auto", "wegame")
+                )
+                if switch_capable and saw_account_rows:
+                    if not absence_seen:
+                        absence_seen = True
+                        self.log(
+                            f"[account] 弹窗内暂未识别到「{account['label']}」，"
+                            f"重开确认一次"
+                        )
+                        winutil.press_key("escape")
+                        time.sleep(0.8)
+                        continue
+                    self.log(
+                        f"[account] 无痕登录弹窗内没有目标账号"
+                        f"「{account['label']}」，切换 WeGame 平台账号"
+                    )
+                    if last_image is not None:
+                        self._dump_account_fail(
+                            last_image, last_lines, account
+                        )
+                    winutil.press_key("escape")
+                    time.sleep(0.8)
+                    raise AccountSelectorError(
+                        f"无痕登录弹窗内没有「{account['label']}」，"
+                        f"需要切换 WeGame 平台账号"
+                    )
                 self.log(
                     f"[account] 选择器已打开但未出现「{account['label']}」，"
                     f"收起后重开"
@@ -1707,10 +1989,11 @@ class Launcher:
             popup_left = True
             for target in targets[:3]:
                 for click_target_x, click_target_y in self._account_click_points(
-                    target
+                    target, account
                 ):
                     self.log(
-                        f"[account] 选择 {account['label']} "
+                        f"[account] 选择 {account['label']}"
+                        f"「{normalize(target.text)}」"
                         f"@({click_target_x:.0f},{click_target_y:.0f})"
                     )
                     winutil.click_client(

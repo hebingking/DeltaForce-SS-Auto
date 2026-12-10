@@ -68,8 +68,10 @@
     }
   },
   "rule": {
-    "group_threshold_minutes": 10,
-    "buffer_seconds": 60
+    "buffer_seconds": 60,
+    "lead_seconds": 60,
+    "inline_wait_seconds": 180,
+    "full_run_gap_minutes": 10
   },
   "timeouts": {
     "wegame_window": 120,

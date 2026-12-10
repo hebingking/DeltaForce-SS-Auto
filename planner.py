@@ -10,11 +10,17 @@ def format_countdown(seconds: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def group_times(entries: list[dict], threshold_seconds: float) -> list[list[dict]]:
+def group_timers(
+    entries: list[dict], threshold_seconds: float
+) -> list[list[dict]]:
     ordered = sorted(entries, key=lambda item: item["seconds"])
     clusters: list[list[dict]] = []
     for entry in ordered:
-        if clusters and entry["seconds"] - clusters[-1][0]["seconds"] <= threshold_seconds:
+        if (
+            clusters
+            and entry["seconds"] - clusters[-1][0]["seconds"]
+            <= threshold_seconds
+        ):
             clusters[-1].append(entry)
         else:
             clusters.append([entry])
@@ -24,20 +30,28 @@ def group_times(entries: list[dict], threshold_seconds: float) -> list[list[dict
 def compute_schedule(
     captured_at: datetime,
     timers: dict[str, dict],
-    threshold_minutes: float = 10,
     buffer_seconds: int = 60,
+    lead_seconds: float = 0,
+    group_threshold_minutes: float = 3,
 ) -> list[dict]:
     entries = [
         {"station": station, "seconds": data["seconds"]}
         for station, data in timers.items()
     ]
-    clusters = group_times(entries, threshold_minutes * 60)
+    if not entries:
+        return []
+    clusters = group_timers(
+        entries, max(0.0, float(group_threshold_minutes)) * 60
+    )
+    earliest = captured_at + timedelta(seconds=10)
     points: list[dict] = []
     for cluster in clusters:
-        anchor = max(cluster, key=lambda item: item["seconds"])
+        anchor = min(cluster, key=lambda item: item["seconds"])
         fire_at = captured_at + timedelta(
-            seconds=anchor["seconds"] + buffer_seconds
+            seconds=anchor["seconds"] + buffer_seconds - lead_seconds
         )
+        if fire_at < earliest:
+            fire_at = earliest
         points.append(
             {
                 "at": fire_at.isoformat(timespec="seconds"),
@@ -46,7 +60,7 @@ def compute_schedule(
                 "stations": [item["station"] for item in cluster],
             }
         )
-    points.sort(key=lambda item: item["at"])
+    points.sort(key=lambda point: point["at"])
     return points
 
 
@@ -62,9 +76,26 @@ def self_test() -> None:
     print(json.dumps(points, ensure_ascii=False, indent=2))
     assert len(points) == 2, points
     assert points[0]["at"] == "2026-11-01T17:18:18", points[0]
+    assert points[0]["anchor"] == "技术中心", points[0]
     assert points[0]["stations"] == ["技术中心"], points[0]
-    assert points[1]["at"] == "2026-11-01T19:18:13", points[1]
-    assert set(points[1]["stations"]) == {"工作台", "制药台", "防具台"}, points[1]
+    assert points[1]["at"] == "2026-11-01T19:18:02", points[1]
+    assert points[1]["anchor"] == "工作台", points[1]
+    assert set(points[1]["stations"]) == {"工作台", "制药台", "防具台"}
+
+    points = compute_schedule(
+        captured, timers, buffer_seconds=60, lead_seconds=60
+    )
+    assert points[0]["at"] == "2026-11-01T17:17:18", points[0]
+    assert points[1]["at"] == "2026-11-01T19:17:02", points[1]
+
+    points = compute_schedule(
+        captured,
+        {"技术中心": {"seconds": 30}},
+        buffer_seconds=60,
+        lead_seconds=300,
+    )
+    assert points[0]["at"] == "2026-11-01T14:15:31", points[0]
+    assert compute_schedule(captured, {}) == []
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ class Workshop:
             item["station"]: item for item in self.craft_config.get("items", [])
         }
 
-    def run(self, game) -> list[dict]:
+    def run(self, game, wait_seconds: float = 0) -> list[dict]:
         cancel.check()
         if not self.craft_config.get("enabled", True):
             self.log("[craft] craft.enabled=false，跳过领取与制作")
@@ -61,8 +61,98 @@ class Workshop:
             results.append(self._run_station(game, station, item))
 
         self._back_to_teqin(game)
+        results.extend(
+            self._wait_and_run(game, results, wait_seconds, producing)
+        )
+        self._back_to_teqin(game)
         self.log(f"[craft] 本轮结果: {results}")
         return results
+
+    def _wait_and_run(
+        self, game, results, wait_seconds: float, producing_at_start: set
+    ) -> list[dict]:
+        """对即将完成的工位做会话内等待，到点后立即处理。"""
+        budget = max(0.0, float(wait_seconds or 0))
+        if budget <= 3:
+            return []
+        processed = {
+            item["station"]
+            for item in results
+            if item.get("skipped") != "producing"
+        }
+        extra: list[dict] = []
+        waited = 0.0
+        while budget > 3:
+            cancel.check()
+            snapshot = self._snapshot(game)
+            if snapshot is None:
+                break
+            image, lines = snapshot
+            size = image.size
+            labels = self._labels(lines, size)
+            if len(labels) < len(self.config["stations"]):
+                break
+            timers = self.reader._assign_timers(
+                labels, self._timers(lines), size[1]
+            )
+            # 初始快照里还在生产、现在已没有倒计时的工位：本次会话内已完成
+            completed = [
+                station
+                for station in producing_at_start
+                if station not in timers and station not in processed
+            ]
+            if completed:
+                for station in completed:
+                    self.log(
+                        f"[craft] {station} 已在本次流程内完成，"
+                        f"立即领取/制作"
+                    )
+                    processed.add(station)
+                    results[:] = [
+                        item
+                        for item in results
+                        if not (
+                            item.get("station") == station
+                            and item.get("skipped") == "producing"
+                        )
+                    ]
+                    extra.append(
+                        self._run_station(
+                            game, station, self.items.get(station, {})
+                        )
+                    )
+                continue
+            candidates = [
+                (data["seconds"], station)
+                for station, data in timers.items()
+                if station not in processed
+                and 0 < data["seconds"] <= budget - 3
+            ]
+            if not candidates:
+                break
+            seconds, station = min(candidates)
+            self.log(
+                f"[craft] 等待 {station} 剩余 {seconds}s 完成后继续"
+                f"（会话内等待）"
+            )
+            time.sleep(seconds + 3)
+            budget -= seconds + 3
+            waited += seconds + 3
+            processed.add(station)
+            results[:] = [
+                item
+                for item in results
+                if not (
+                    item.get("station") == station
+                    and item.get("skipped") == "producing"
+                )
+            ]
+            extra.append(
+                self._run_station(game, station, self.items.get(station, {}))
+            )
+        if waited:
+            self.log(f"[craft] 会话内等待共 {int(waited)}s")
+        return extra
 
     def _run_station(self, game, station: str, item: dict) -> dict:
         name = (item.get("name") or "").strip()
@@ -104,7 +194,7 @@ class Workshop:
                 if attempt < 2:
                     self.log(f"[craft] {station} 重试（{attempt + 1}/2）")
                     self._back_to_teqin(game)
-                    time.sleep(2.0)
+                    time.sleep(1.0)
                     continue
                 self._back_to_teqin(game)
                 return {
@@ -476,7 +566,7 @@ class Workshop:
         produce = self._bottom_button(lines, size, "生产")
         if produce is not None:
             self._click_button(game, "生产", produce)
-            time.sleep(2.0)
+            time.sleep(0.5)
             self._back_to_teqin(game)
             return
 
@@ -484,7 +574,7 @@ class Workshop:
         if fill is None:
             raise WorkshopError("未找到「一键补齐」或「生产」按钮")
         self._click_button(game, "一键补齐", fill)
-        time.sleep(1.8)
+        time.sleep(0.5)
 
         price_line: OcrLine | None = None
         total: int | None = None
@@ -509,7 +599,7 @@ class Workshop:
             produce = self._bottom_button(lines, size, "生产")
             if produce is not None:
                 self._click_button(game, "生产", produce)
-                time.sleep(2.0)
+                time.sleep(0.5)
                 self._back_to_teqin(game)
                 return
             button = (
@@ -523,7 +613,7 @@ class Workshop:
                     f" @({button[0]},{button[1]})"
                 )
                 winutil.click_client(game.hwnd, button[0], button[1])
-                time.sleep(2.0)
+                time.sleep(0.5)
             else:
                 self._save_craft_failure(last_image, station)
                 raise WorkshopError("一键补齐清单未出现购买按钮")
@@ -537,7 +627,7 @@ class Workshop:
 
             self.log(f"[craft] 一键补齐 总价 {total}，点击购买")
             winutil.click_client(game.hwnd, price_line.cx, price_line.cy)
-            time.sleep(2.0)
+            time.sleep(0.5)
 
         produced = False
         deadline = time.time() + 20
@@ -554,5 +644,5 @@ class Workshop:
             time.sleep(1.5)
         if not produced:
             raise WorkshopError("购买完成后未出现「生产」按钮")
-        time.sleep(2.0)
+        time.sleep(0.5)
         self._back_to_teqin(game)

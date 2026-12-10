@@ -33,7 +33,7 @@ def _normalize_switch(item: dict, platform: str, wegame_account: str) -> str:
     raw = str(item.get("switch") or "").strip().lower()
     if raw in ("game", "wegame", "auto"):
         return raw
-    if platform == "qq" and wegame_account:
+    if wegame_account:
         return "auto"
     return "game"
 

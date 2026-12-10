@@ -3,10 +3,13 @@ from __future__ import annotations
 import copy
 import ctypes
 import json
+import os
 import re
+import subprocess
+import sys
 import threading
 import tkinter as tk
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -23,6 +26,8 @@ from accounts import (
 from exchange import format_accounts_history
 from planner import compute_schedule
 
+AUTOSTART_TASK = "orc-sjz"
+
 
 class SettingsWindow:
     def __init__(self, config, logger, reader, schedule, base_dir):
@@ -37,10 +42,10 @@ class SettingsWindow:
         self.root.title("三角洲特勤处助手")
         screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
-        window_width = min(860, max(720, screen_width - 120))
-        window_height = min(1000, max(560, screen_height - 60))
+        window_width = min(1000, max(820, screen_width - 120))
+        window_height = min(1100, max(640, screen_height - 80))
         self.root.geometry(f"{window_width}x{window_height}")
-        self.root.minsize(700, 560)
+        self.root.minsize(760, 600)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self._build()
         self._load_fields()
@@ -142,14 +147,14 @@ class SettingsWindow:
         rules.pack(fill="x", pady=(8, 0))
         row = ttk.Frame(rules)
         row.pack(fill="x")
-        ttk.Label(row, text="四工位分组阈值(分钟)").pack(side="left")
-        self.threshold_var = tk.StringVar()
-        ttk.Entry(row, textvariable=self.threshold_var, width=8).pack(
-            side="left", padx=(4, 16)
-        )
         ttk.Label(row, text="启动缓冲(秒)").pack(side="left")
         self.buffer_var = tk.StringVar()
         ttk.Entry(row, textvariable=self.buffer_var, width=8).pack(
+            side="left", padx=(4, 16)
+        )
+        ttk.Label(row, text="提前量(秒,0=关闭)").pack(side="left")
+        self.lead_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.lead_var, width=8).pack(
             side="left", padx=(4, 16)
         )
         ttk.Label(row, text="一键补齐上限(留空=不限)").pack(side="left")
@@ -157,6 +162,18 @@ class SettingsWindow:
         ttk.Entry(row, textvariable=self.limit_var, width=12).pack(
             side="left", padx=(4, 0)
         )
+        wait_row = ttk.Frame(rules)
+        wait_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(wait_row, text="等待/分组(秒,0=关闭)").pack(side="left")
+        self.inline_wait_var = tk.StringVar(value="180")
+        ttk.Entry(wait_row, textvariable=self.inline_wait_var, width=8).pack(
+            side="left", padx=(4, 16)
+        )
+        ttk.Label(
+            wait_row,
+            text="剩余≤该值就在线等待，同时作为排程分组窗口",
+        ).pack(side="left")
+
         self.exit_after_var = tk.BooleanVar(value=True)
         self.close_wegame_var = tk.BooleanVar(value=False)
         self.close_wegame_delay_var = tk.StringVar(value="5")
@@ -189,6 +206,17 @@ class SettingsWindow:
             close_wegame_row,
             textvariable=self.close_wegame_delay_var,
             width=5,
+        ).pack(side="left", padx=(4, 0))
+
+        full_run_row = ttk.Frame(rules)
+        full_run_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(
+            full_run_row,
+            text="两账号排程间隔超过该值时合并制造+兑换(分钟，0=关闭)",
+        ).pack(side="left")
+        self.full_run_gap_var = tk.StringVar(value="10")
+        ttk.Entry(
+            full_run_row, textvariable=self.full_run_gap_var, width=6
         ).pack(side="left", padx=(4, 0))
 
         exchange_row = ttk.Frame(rules)
@@ -278,6 +306,57 @@ class SettingsWindow:
             textvariable=self.quartermaster_restock_buffer_var,
             width=6,
         ).pack(side="left", padx=(4, 0))
+
+        system = ttk.LabelFrame(main, text="系统", padding=8)
+        system.pack(fill="x", pady=(8, 0))
+        autostart_row = ttk.Frame(system)
+        autostart_row.pack(fill="x")
+        self.autostart_var = tk.BooleanVar(value=False)
+        self.autostart_check = ttk.Checkbutton(
+            autostart_row,
+            text="登录时自动启动（计划任务，最高权限）",
+            variable=self.autostart_var,
+            command=self._toggle_autostart,
+        )
+        self.autostart_check.pack(side="left")
+        self.autostart_status_var = tk.StringVar(value="")
+        ttk.Label(
+            autostart_row, textvariable=self.autostart_status_var
+        ).pack(side="left", padx=(12, 0))
+
+        shutdown_row = ttk.Frame(system)
+        shutdown_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(shutdown_row, text="定时关机").pack(side="left")
+        self.shutdown_hour_var = tk.StringVar()
+        ttk.Spinbox(
+            shutdown_row,
+            from_=0,
+            to=23,
+            width=3,
+            format="%02.0f",
+            textvariable=self.shutdown_hour_var,
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(shutdown_row, text="时").pack(side="left")
+        self.shutdown_minute_var = tk.StringVar()
+        ttk.Spinbox(
+            shutdown_row,
+            from_=0,
+            to=59,
+            width=3,
+            format="%02.0f",
+            textvariable=self.shutdown_minute_var,
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(shutdown_row, text="分").pack(side="left")
+        ttk.Button(
+            shutdown_row, text="设置", command=self._set_shutdown
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            shutdown_row, text="取消定时关机", command=self._cancel_shutdown
+        ).pack(side="left", padx=(6, 0))
+        self.shutdown_status_var = tk.StringVar(value="未设置")
+        ttk.Label(
+            shutdown_row, textvariable=self.shutdown_status_var
+        ).pack(side="left", padx=(12, 0))
 
         sched = ttk.LabelFrame(main, text="下次自动启动", padding=8)
         sched.pack(fill="x", pady=(8, 0))
@@ -371,8 +450,11 @@ class SettingsWindow:
         self.proc_var.set(self.config.get("game_process_hint", ""))
         self.title_var.set(self.config.get("game_title_hint", ""))
         rule = self.config.get("rule", {})
-        self.threshold_var.set(str(rule.get("group_threshold_minutes", 10)))
         self.buffer_var.set(str(rule.get("buffer_seconds", 60)))
+        self.lead_var.set(str(rule.get("lead_seconds", 60)))
+        self.inline_wait_var.set(
+            str(rule.get("inline_wait_seconds", 180))
+        )
         limit = self.config.get("craft", {}).get("max_purchase_total")
         self.limit_var.set("" if limit is None else str(limit))
         self.exit_after_var.set(
@@ -383,6 +465,9 @@ class SettingsWindow:
         )
         self.close_wegame_delay_var.set(
             str(self.config.get("close_wegame_delay_seconds", 5))
+        )
+        self.full_run_gap_var.set(
+            str(rule.get("full_run_gap_minutes", 10))
         )
         self.prevent_sleep_var.set(bool(self.config.get("prevent_sleep", True)))
         self.catch_up_var.set(str(self.config.get("catch_up_hours", 24)))
@@ -448,6 +533,220 @@ class SettingsWindow:
             station = item.get("station")
             if station in self.item_vars:
                 self.item_vars[station].set(item.get("name", ""))
+        self._refresh_autostart_state()
+        self._refresh_shutdown_status()
+        shutdown_at = self.schedule.shutdown_status().get("at")
+        if shutdown_at:
+            at = datetime.fromisoformat(shutdown_at)
+            self.shutdown_hour_var.set(f"{at:%H}")
+            self.shutdown_minute_var.set(f"{at:%M}")
+
+    # ---------- shutdown ----------
+    def _set_shutdown(self) -> None:
+        try:
+            hour = int(self.shutdown_hour_var.get().strip())
+            minute = int(self.shutdown_minute_var.get().strip())
+        except ValueError:
+            messagebox.showerror(
+                "定时关机", "请选择小时和分钟", parent=self.root
+            )
+            return
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            messagebox.showerror(
+                "定时关机", "小时 0–23，分钟 0–59", parent=self.root
+            )
+            return
+        now = datetime.now()
+        target = now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        day = "今天"
+        if target <= now:
+            target += timedelta(days=1)
+            day = "明天"
+        if not messagebox.askyesno(
+            "定时关机",
+            f"确定在{day} {target:%H:%M} 关闭电脑吗？\n"
+            "到点有流程在运行时会等流程结束后再关机；"
+            "程序退出会取消。",
+            parent=self.root,
+        ):
+            return
+        self.schedule.set_shutdown_at(target)
+        self._refresh_shutdown_status()
+        self._set_status(f"已设置定时关机：{day} {target:%H:%M}")
+
+    def _cancel_shutdown(self) -> None:
+        status = self.schedule.shutdown_status()
+        if not (
+            status.get("at")
+            or status.get("pending")
+            or status.get("os_active")
+        ):
+            self._set_status("当前没有定时关机")
+            return
+        self.schedule.cancel_shutdown()
+        self._refresh_shutdown_status()
+        self._set_status("已取消定时关机")
+
+    def _refresh_shutdown_status(self) -> None:
+        try:
+            status = self.schedule.shutdown_status()
+        except Exception:
+            return
+        if status.get("os_active"):
+            self.shutdown_status_var.set(
+                "已触发：60 秒后关机（可点「取消定时关机」）"
+            )
+            return
+        if status.get("pending"):
+            self.shutdown_status_var.set("已到点：等待流程结束后关机")
+            return
+        at_text = status.get("at")
+        if not at_text:
+            self.shutdown_status_var.set("未设置")
+            return
+        at = datetime.fromisoformat(at_text)
+        remain = max(0, int((at - datetime.now()).total_seconds()))
+        hours, rem = divmod(remain, 3600)
+        minutes, _seconds = divmod(rem, 60)
+        day = "今天" if at.date() == datetime.now().date() else "明天"
+        self.shutdown_status_var.set(
+            f"已设置：{day} {at:%H:%M}（剩余 {hours} 小时 {minutes} 分）"
+        )
+
+    # ---------- autostart ----------
+    def _autostart_exe(self):
+        if not getattr(sys, "frozen", False):
+            return None
+        return Path(sys.executable).resolve()
+
+    @staticmethod
+    def _run_schtasks(args: list[str]):
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return subprocess.run(
+            ["schtasks", *args],
+            capture_output=True,
+            text=True,
+            encoding="mbcs",
+            errors="replace",
+            creationflags=creationflags,
+        )
+
+    def _autostart_installed(self) -> bool:
+        try:
+            return (
+                self._run_schtasks(
+                    ["/Query", "/TN", AUTOSTART_TASK]
+                ).returncode
+                == 0
+            )
+        except Exception:
+            return False
+
+    def _autostart_command(self) -> str:
+        try:
+            result = self._run_schtasks(
+                ["/Query", "/TN", AUTOSTART_TASK, "/XML"]
+            )
+            if result.returncode != 0:
+                return ""
+            match = re.search(
+                r"<Command>(.*?)</Command>", result.stdout or "", re.S
+            )
+            return match.group(1).strip() if match else ""
+        except Exception:
+            return ""
+
+    def _refresh_autostart_state(self) -> None:
+        exe = self._autostart_exe()
+        installed = self._autostart_installed()
+        self.autostart_var.set(installed)
+        self.autostart_check.configure(
+            state="normal" if exe is not None else "disabled"
+        )
+        if exe is None:
+            self.autostart_status_var.set("需使用打包后的 exe 安装")
+        elif installed:
+            command = self._autostart_command()
+            if command and os.path.normcase(command) != os.path.normcase(
+                str(exe)
+            ):
+                self.autostart_status_var.set(
+                    "已安装（指向其它路径，取消后重新勾选可更新）"
+                )
+            else:
+                self.autostart_status_var.set("已安装：登录后 30 秒启动")
+        else:
+            self.autostart_status_var.set("未安装")
+
+    def _toggle_autostart(self) -> None:
+        exe = self._autostart_exe()
+        if exe is None:
+            self.autostart_var.set(False)
+            self.autostart_status_var.set("需使用打包后的 exe 安装")
+            messagebox.showinfo(
+                "登录自启动",
+                "请使用打包后的 orc-sjz.exe 安装自启动。",
+                parent=self.root,
+            )
+            return
+        if self.autostart_var.get():
+            result = self._run_schtasks(
+                [
+                    "/Create",
+                    "/TN",
+                    AUTOSTART_TASK,
+                    "/TR",
+                    f'"{exe}"',
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "HIGHEST",
+                    "/DELAY",
+                    "0000:30",
+                    "/F",
+                ]
+            )
+            if result.returncode == 0:
+                self.autostart_status_var.set("已安装：登录后 30 秒启动")
+                self.logger("[gui] 已安装登录自启动（计划任务 orc-sjz）")
+                self._set_status("已安装登录自启动")
+                return
+            self.autostart_var.set(False)
+            self.autostart_status_var.set("安装失败")
+            detail = (result.stderr or result.stdout or "").strip()
+            self.logger(f"[gui] 安装登录自启动失败: {detail}")
+            messagebox.showerror(
+                "自启动安装失败",
+                detail or "schtasks 执行失败（需要管理员权限）",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "移除自启动",
+            "确定要移除登录自启动（计划任务 orc-sjz）吗？",
+            parent=self.root,
+        ):
+            self.autostart_var.set(True)
+            return
+        result = self._run_schtasks(
+            ["/Delete", "/TN", AUTOSTART_TASK, "/F"]
+        )
+        if result.returncode == 0 or not self._autostart_installed():
+            self.autostart_status_var.set("未安装")
+            self.logger("[gui] 已移除登录自启动（计划任务 orc-sjz）")
+            self._set_status("已移除登录自启动")
+            return
+        self.autostart_var.set(True)
+        self.autostart_status_var.set("移除失败")
+        detail = (result.stderr or result.stdout or "").strip()
+        self.logger(f"[gui] 移除登录自启动失败: {detail}")
+        messagebox.showerror(
+            "自启动移除失败",
+            detail or "schtasks 执行失败（需要管理员权限）",
+            parent=self.root,
+        )
 
     # ---------- account choices ----------
     def _account_choice_items(self) -> list[dict]:
@@ -542,8 +841,11 @@ class SettingsWindow:
             )
             return
         try:
-            threshold = float(self.threshold_var.get())
             buffer_seconds = int(self.buffer_var.get())
+            lead_seconds = float(self.lead_var.get().strip() or "0")
+            inline_wait = float(
+                self.inline_wait_var.get().strip() or "0"
+            )
             limit_text = self.limit_var.get().strip()
             limit = int(limit_text) if limit_text else None
             catch_up_hours = float(self.catch_up_var.get().strip() or "0")
@@ -552,6 +854,9 @@ class SettingsWindow:
             )
             close_wegame_delay = float(
                 self.close_wegame_delay_var.get().strip() or "0"
+            )
+            full_run_gap = float(
+                self.full_run_gap_var.get().strip() or "0"
             )
             qm_limit_text = self.quartermaster_max_total_var.get().strip()
             qm_limit = int(qm_limit_text) if qm_limit_text else None
@@ -585,13 +890,18 @@ class SettingsWindow:
                         "quantity": quantity,
                     }
                 )
-            if close_wegame_delay < 0:
+            if close_wegame_delay < 0 or full_run_gap < 0:
+                raise ValueError
+            if not (0 <= lead_seconds <= 300):
+                raise ValueError
+            if not (0 <= inline_wait <= 600):
                 raise ValueError
         except ValueError:
             messagebox.showerror(
                 "配置错误",
-                "阈值 / 缓冲 / 上限 / 补跑窗口 / 折扣 / 关闭延迟必须是数字，"
-                "且关闭延迟不能为负；军需处物品格式为 "
+                "缓冲 / 提前量 / 游戏内等待 / 上限 / 补跑窗口 / 折扣 / "
+                "关闭延迟 / 合并间隔必须是数字；提前量 0–300 秒、"
+                "游戏内等待 0–600 秒，其它不能为负；军需处物品格式为 "
                 "部门|分类|物品|数量（多条用 ; 分隔，数量可写 max）",
             )
             return
@@ -600,8 +910,10 @@ class SettingsWindow:
         self.config["game_process_hint"] = self.proc_var.get().strip()
         self.config["game_title_hint"] = self.title_var.get().strip()
         self.config.setdefault("rule", {})
-        self.config["rule"]["group_threshold_minutes"] = threshold
         self.config["rule"]["buffer_seconds"] = buffer_seconds
+        self.config["rule"]["lead_seconds"] = lead_seconds
+        self.config["rule"]["inline_wait_seconds"] = inline_wait
+        self.config["rule"]["full_run_gap_minutes"] = full_run_gap
         self.config.setdefault("craft", {})
         self.config["craft"]["max_purchase_total"] = limit
         self.config["exit_game_after_read"] = bool(self.exit_after_var.get())
@@ -785,11 +1097,18 @@ class SettingsWindow:
                 lines = "；".join(
                     f"{name} {data['text']}" for name, data in timers.items()
                 ) or "无"
+                wait_seconds = float(
+                    self.config["rule"].get(
+                        "inline_wait_seconds", 180
+                    )
+                    or 0
+                )
                 points = compute_schedule(
                     datetime.fromisoformat(result["captured_at"]),
                     timers,
-                    self.config["rule"]["group_threshold_minutes"],
-                    self.config["rule"]["buffer_seconds"],
+                    self.config["rule"].get("buffer_seconds", 60),
+                    self.config["rule"].get("lead_seconds", 60),
+                    wait_seconds / 60,
                 )
                 preview = "；".join(
                     f"{p['anchor']} {p['at'][5:16].replace('T', ' ')}"
@@ -1031,6 +1350,7 @@ class SettingsWindow:
             text = "（已暂停）\n" + text
         self.schedule_label.config(text=text)
         self._refresh_exchange_status()
+        self._refresh_shutdown_status()
         self.root.after(2000, self._refresh_schedule)
 
     # ---------- window ----------
@@ -1399,18 +1719,17 @@ class AccountManager:
         if self.tree.selection():
             self.tree.selection_remove(self.tree.selection())
         self.hint_var.set(
-            "填写显示名、WeGame QQ；需要保存密码时输入密码会自动勾选「保存密码」。"
+            "填写显示名、WeGame QQ（QQ/微信都可绑定同一平台号）；"
+            "微信自动切换时匹配文本要填弹窗里的微信昵称；"
+            "需要保存密码时输入密码会自动勾选「保存密码」。"
         )
 
     def _on_platform_changed(self, _event=None) -> None:
         self._update_platform_state()
 
     def _update_platform_state(self) -> None:
-        if self.platform_var.get() == "微信":
-            self.switch_var.set(self.SWITCH_CHOICES[0][0])
-            self.switch_box.configure(state="disabled")
-        else:
-            self.switch_box.configure(state="readonly")
+        # 微信也可以绑定 WeGame QQ 并自动切换平台账号
+        self.switch_box.configure(state="readonly")
 
     def _on_password_edit(self, *_args) -> None:
         if self.pwd_var.get():
@@ -1470,9 +1789,6 @@ class AccountManager:
         platform = self._platform_code(self.platform_var.get())
         qq = re.sub(r"\D", "", self.qq_var.get())
         switch = self._switch_code(self.switch_var.get())
-        if platform == "wechat":
-            switch = "game"
-            qq = ""
         if switch in ("auto", "wegame") and not qq:
             messagebox.showerror(
                 "账号错误",
@@ -1486,9 +1802,29 @@ class AccountManager:
             if part.strip()
         ]
         if not matches:
-            matches = [qq] if qq else [label]
-        if switch in ("auto", "wegame") and qq and qq not in matches:
+            matches = [qq] if (platform == "qq" and qq) else [label]
+        if (
+            platform == "qq"
+            and switch in ("auto", "wegame")
+            and qq
+            and qq not in matches
+        ):
             matches.insert(0, qq)
+        if platform == "wechat" and switch in ("auto", "wegame"):
+            generic = {"qq", "微信", "wechat", "wx", "weixin"}
+            specific = [
+                match
+                for match in matches
+                if match.strip().lower() not in generic and match.strip() != qq
+            ]
+            if not specific:
+                messagebox.showerror(
+                    "账号错误",
+                    "微信账号选择「自动/WeGame 切换用户」时，"
+                    "匹配文本要填无痕登录弹窗里的微信昵称（不能只填「微信」）",
+                    parent=self.top,
+                )
+                return False
         if self.current_key and key != self.current_key:
             messagebox.showerror(
                 "账号错误",

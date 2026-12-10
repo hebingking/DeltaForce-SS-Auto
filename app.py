@@ -255,11 +255,15 @@ def main() -> None:
             try:
                 result = launcher.run(account)
                 completed_any = True
+                wait_seconds = float(
+                    config["rule"].get("inline_wait_seconds", 180) or 0
+                )
                 points = compute_schedule(
                     datetime.fromisoformat(result["captured_at"]),
                     result["timers"],
-                    config["rule"]["group_threshold_minutes"],
-                    config["rule"]["buffer_seconds"],
+                    config["rule"].get("buffer_seconds", 60),
+                    config["rule"].get("lead_seconds", 60),
+                    wait_seconds / 60,
                 )
                 output.append(
                     {
