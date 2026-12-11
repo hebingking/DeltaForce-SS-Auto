@@ -21,6 +21,7 @@ from exchange import ExchangeRunner
 from ocr_backend import normalize
 from quartermaster import QuartermasterRunner
 from reader import BASE_DIR, LOGIN_KEYWORDS, Reader, find_line, match_score
+from weekly import WeeklyClaimRunner
 from workshop import Workshop
 
 
@@ -45,6 +46,7 @@ class Launcher:
             recover_page=self._recover_exchange_page,
         )
         self.quartermaster = QuartermasterRunner(config, logger, self.reader)
+        self.weekly_claim = WeeklyClaimRunner(config, logger, self.reader)
         self.secrets = SecretStore()
         self.session_path = BASE_DIR / "wegame_session.json"
 
@@ -182,7 +184,7 @@ class Launcher:
             self.config.get("rule", {}).get("inline_wait_seconds", 180) or 0
         )
 
-    def _prepare_game(self, account: dict | None):
+    def _prepare_game(self, account: dict | None, stop_at_lobby: bool = False):
         label = account["label"] if account else "默认"
         cancel.check()
         if winutil.is_desktop_locked():
@@ -207,7 +209,9 @@ class Launcher:
             self._open_delta_and_launch(account)
             game = self._wait_game_window()
         self._verify_account(game, account)
-        self._drive_to_teqin(game)
+        self._drive_to_teqin(
+            game, account=account, stop_at_lobby=stop_at_lobby
+        )
         time.sleep(2.0)
         return game
 
@@ -430,6 +434,43 @@ class Launcher:
                 pass
             except Exception as exc:
                 self.log(f"[launcher] 军需处补货退出游戏失败: {exc}")
+
+    def run_weekly(self, account: dict | None = None) -> dict:
+        label = account["label"] if account else "默认"
+        self.log(
+            "=" * 24
+            + f" 周日领券 {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        game = self._prepare_game(account, stop_at_lobby=True)
+        try:
+            if not self._ensure_lobby(game):
+                raise LaunchError("未能回到大厅，无法打开活动页")
+            return self.weekly_claim.run(game, account, manual=True)
+        finally:
+            try:
+                self._quit_game(game, "领券完成")
+            except RunCancelled:
+                pass
+            except Exception as exc:
+                self.log(f"[launcher] 领券后退出游戏失败: {exc}")
+
+    def _ensure_lobby(self, game, timeout: float = 15.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            cancel.check()
+            size, lines = self._ocr(game)
+            if size is not None and lines and self._is_lobby(lines, size[1]):
+                return True
+            if size is not None and lines:
+                tab = find_line(lines, "开始游戏", y_max=size[1] * 0.2)
+                if tab is not None:
+                    self._click(game, tab)
+                    time.sleep(1.5)
+                    continue
+            winutil.press_key("escape")
+            time.sleep(1.0)
+        return False
 
     def _expected_uid(self, account: dict | None) -> str:
         if not account:
@@ -849,7 +890,7 @@ class Launcher:
         except Exception as exc:
             self.log(f"[account] 保存现场失败: {exc}")
 
-    def _checkbox_checked(self, image, label_line) -> bool:
+    def _checkbox_state(self, image, label_line) -> tuple[float, float]:
         half = max(6, int(round(label_line.height * 0.65)))
         cx = int(round(label_line.left - label_line.height * 1.05))
         cy = int(round(label_line.cy))
@@ -861,12 +902,20 @@ class Launcher:
         )
         gray = image.convert("L").crop(box)
         histogram = gray.histogram()
-        total = sum(histogram)
-        if not total:
-            return False
-        bright = sum(histogram[121:])
-        ratio = bright / total
-        return ratio >= 0.12
+        total = sum(histogram) or 1
+        bright = sum(histogram[121:]) / total
+        rgb = image.convert("RGB").crop(box)
+        pixels = list(rgb.getdata())
+        total_px = max(1, len(pixels))
+        gold = (
+            sum(
+                1
+                for r, g, b in pixels
+                if r >= 160 and g >= 110 and b <= 120 and r >= g + 20
+            )
+            / total_px
+        )
+        return bright, gold
 
     def _ensure_remember_checked(self, login) -> None:
         image, lines = self.reader.ocr(login, fast=False)
@@ -874,24 +923,40 @@ class Launcher:
         if label is None:
             self.log("[account] 未找到「记住密码」勾选框，跳过")
             return
-        checked = self._checkbox_checked(image, label)
+        bright, gold = self._checkbox_state(image, label)
+        checked = bright >= 0.12 or gold >= 0.03
+        uncertain = (
+            not checked and not (bright < 0.06 and gold < 0.015)
+        )
         self.log(
-            f"[account] 记住密码当前"
-            f"{'已勾选' if checked else '未勾选'}"
+            f"[account] 记住密码状态 bright={bright:.2f} "
+            f"gold={gold:.2f}"
         )
         if checked:
+            self.log("[account] 记住密码当前已勾选，保持不动")
             return
+        if uncertain:
+            self.log(
+                "[account] 记住密码状态不确定，保持不动（不点击）"
+            )
+            return
+        self.log("[account] 记住密码当前未勾选，点击勾选")
         half = max(6, int(round(label.height * 0.65)))
         cx = int(round(label.left - label.height * 1.05))
         cy = int(round(label.cy))
         winutil.click_client(login.hwnd, cx, cy)
-        time.sleep(0.5)
+        time.sleep(0.6)
         try:
             image = winutil.capture_client(login.hwnd)
-            if self._checkbox_checked(image, label):
+            bright, gold = self._checkbox_state(image, label)
+            if bright >= 0.12 or gold >= 0.03:
                 self.log("[account] 已勾选「记住密码」")
             else:
-                self.log("[account] 勾选「记住密码」后状态未确认")
+                self.log(
+                    f"[account] 勾选后仍未确认"
+                    f"（bright={bright:.2f} gold={gold:.2f}），"
+                    f"不重复点击"
+                )
         except Exception as exc:
             self.log(f"[account] 校验「记住密码」失败: {exc}")
 
@@ -1683,20 +1748,6 @@ class Launcher:
             ]
         return matches
 
-    def _line_matches_account(self, line, account: dict) -> bool:
-        # 这里校验的是「启动」左侧底部的账号按钮（只显示 QQ/微信），
-        # 弹窗里的具体行由 _find_account_lines 用精确匹配判断。
-        norm = normalize(line.text).lower()
-        values = [
-            account.get("key"),
-            account.get("label"),
-            *account.get("matches", []),
-        ]
-        for value in values:
-            if value and normalize(str(value)).lower() in norm:
-                return True
-        return False
-
     def _account_menu_region(self, size) -> tuple[int, int, int, int]:
         """账号选择器弹窗的大致区域（客户端像素）。
 
@@ -1806,59 +1857,26 @@ class Launcher:
                 result.append((x, y))
         return result
 
-    def _account_switch_state(self, window, account, start, size):
-        width, height = size
-        _image, lines = self.reader.ocr(
-            window, region=self._account_menu_region(size)
-        )
+    def _popup_visible(self, window, size) -> bool:
+        try:
+            _image, lines = self.reader.ocr(
+                window, region=self._account_menu_region(size)
+            )
+        except Exception:
+            return False
         text = self._text(lines)
-        popup = "无痕登录" in text or any(
+        return "无痕登录" in text or any(
             "注销" in normalize(line.text) for line in lines
         )
-        bottom_region = (
-            int(width * 0.40),
-            int(height * 0.86),
-            int(width * 0.78),
-            int(height * 0.99),
-        )
-        _bottom_image, bottom_lines = self.reader.ocr(
-            window, region=bottom_region
-        )
-        button = self._find_account_button(bottom_lines, start, size)
-        label_ok = bool(
-            button is not None
-            and self._line_matches_account(button, account)
-        )
-        return popup, label_ok
 
-    def _wait_account_switched(self, window, account, start, size, timeout=7.0):
+    def _wait_account_switched(self, window, size, timeout=7.0):
         deadline = time.time() + timeout
-        grace = None
-        popup_left = False
         while time.time() < deadline:
             cancel.check()
-            try:
-                popup, label_ok = self._account_switch_state(
-                    window, account, start, size
-                )
-            except Exception as exc:
-                self.log(f"[account] 校验切换状态失败: {exc}")
-                time.sleep(0.4)
-                continue
-            popup_left = popup
-            if label_ok:
-                if popup:
-                    winutil.press_key("escape")
-                return True, popup
-            if not popup:
-                if grace is None:
-                    grace = time.time() + 4.0
-                elif time.time() >= grace:
-                    return False, False
-            else:
-                grace = None
-            time.sleep(0.45)
-        return False, popup_left
+            if not self._popup_visible(window, size):
+                return True, False
+            time.sleep(0.35)
+        return False, True
 
     def _dump_account_fail(self, image, lines, account: dict) -> None:
         """选择器里没找到账号时留证据：原图 + 该帧全部识别行。"""
@@ -2001,7 +2019,7 @@ class Launcher:
                     )
                     time.sleep(1.0)
                     confirmed, popup_left = self._wait_account_switched(
-                        window, account, start, size
+                        window, size
                     )
                     if confirmed:
                         self.log(
@@ -2021,11 +2039,6 @@ class Launcher:
                 winutil.press_key("escape")
             time.sleep(0.8)
 
-        _size, current_lines = self._ocr(window)
-        current = self._find_account_button(current_lines, start, size)
-        if current is not None and self._line_matches_account(current, account):
-            self.log(f"[account] 当前账号已是 {account['label']}，继续")
-            return
         if last_image is not None:
             self._dump_account_fail(last_image, last_lines, account)
         seen = [
@@ -2138,7 +2151,11 @@ class Launcher:
         return False
 
     def _drive_to_teqin(
-        self, game: winutil.WindowInfo, timeout: float | None = None
+        self,
+        game: winutil.WindowInfo,
+        timeout: float | None = None,
+        account: dict | None = None,
+        stop_at_lobby: bool = False,
     ) -> None:
         timeouts = self.config["timeouts"]
         total = (
@@ -2163,6 +2180,7 @@ class Launcher:
         space_hits = 0
         last_space = 0.0
         last_tab = 0.0
+        weekly_tried = False
 
         while time.time() < deadline:
             cancel.check()
@@ -2185,6 +2203,22 @@ class Launcher:
                 return
 
             if self._is_lobby(lines, height):
+                if stop_at_lobby:
+                    return
+                if (
+                    account is not None
+                    and not weekly_tried
+                    and self.weekly_claim.is_due(account)
+                ):
+                    weekly_tried = True
+                    self.log("[weekly] 周日自动领取洲末军火库装备券")
+                    try:
+                        self.weekly_claim.run(game, account)
+                    except RunCancelled:
+                        raise
+                    except Exception as exc:
+                        self.log(f"[weekly] 自动领券失败: {exc}")
+                    continue
                 tab = find_line(lines, "特勤处", y_max=height * 0.2)
                 if tab is not None:
                     self._click(game, tab)

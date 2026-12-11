@@ -174,6 +174,18 @@ class SettingsWindow:
             text="剩余≤该值就在线等待，同时作为排程分组窗口",
         ).pack(side="left")
 
+        weekly_row = ttk.Frame(rules)
+        weekly_row.pack(fill="x", pady=(4, 0))
+        self.weekly_enabled_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            weekly_row,
+            text="周日自动领取洲末军火库装备券",
+            variable=self.weekly_enabled_var,
+        ).pack(side="left")
+        ttk.Label(
+            weekly_row, text="（手动测试用下方「周日领券(测试)」）"
+        ).pack(side="left", padx=(8, 0))
+
         self.exit_after_var = tk.BooleanVar(value=True)
         self.close_wegame_var = tk.BooleanVar(value=False)
         self.close_wegame_delay_var = tk.StringVar(value="5")
@@ -392,6 +404,11 @@ class SettingsWindow:
             text="只执行制造领取",
             command=self._run_craft_only,
         ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            manual,
+            text="周日领券(测试)",
+            command=self._run_weekly_test,
+        ).pack(side="left", padx=(6, 0))
 
         today_frame = ttk.LabelFrame(main, text="今日兑换（交易行）", padding=8)
         today_frame.pack(fill="x", pady=(8, 0))
@@ -471,6 +488,13 @@ class SettingsWindow:
         )
         self.prevent_sleep_var.set(bool(self.config.get("prevent_sleep", True)))
         self.catch_up_var.set(str(self.config.get("catch_up_hours", 24)))
+        self.weekly_enabled_var.set(
+            bool(
+                self.config.get("weekly_claim", {}).get(
+                    "enabled", True
+                )
+            )
+        )
         exchange = self.config.get("exchange", {})
         self.exchange_enabled_var.set(bool(exchange.get("enabled", True)))
         self.exchange_discount_var.set(
@@ -923,6 +947,11 @@ class SettingsWindow:
         self.config["close_wegame_delay_seconds"] = close_wegame_delay
         self.config["prevent_sleep"] = bool(self.prevent_sleep_var.get())
         self.config["catch_up_hours"] = catch_up_hours
+        self.config.setdefault("weekly_claim", {})
+        self.config["weekly_claim"]["enabled"] = bool(
+            self.weekly_enabled_var.get()
+        )
+        self.config["weekly_claim"].setdefault("weekday", 6)
         for account_item in self.config.get("accounts", {}).get("items", []):
             account_key = str(account_item.get("key") or "")
             if account_key in self.account_vars:
@@ -1169,6 +1198,25 @@ class SettingsWindow:
                     self.account_vars[account_key].get()
                 )
         return keys
+
+    def _run_weekly_test(self) -> None:
+        keys = self._sync_enabled_accounts()
+        if self.account_vars and not keys:
+            messagebox.showerror(
+                "账号未选择",
+                "至少勾选一个账号（QQ 或 微信）",
+                parent=self.root,
+            )
+            return
+        self.schedule.trigger_now(
+            "界面领券测试",
+            mode=self.schedule.mode,
+            account_keys=sorted(keys) if self.account_vars else None,
+            phase="weekly",
+        )
+        self._set_status(
+            "已开始周日领券测试（会启动游戏并真实领取，忽略周日限制）"
+        )
 
     def _run_exchange_only(self) -> None:
         exchange = self.config.setdefault("exchange", {})

@@ -94,6 +94,7 @@ VK = {
     "control": 0x11,
     "shift": 0x10,
     "f4": 0x73,
+    "f7": 0x76,
     "alt": 0xA4,
 }
 
@@ -411,6 +412,22 @@ def click_client(hwnd: int, x: float, y: float) -> None:
     _send_inputs(INPUT(INPUT_MOUSE, down))
     time.sleep(0.06)
     _send_inputs(INPUT(INPUT_MOUSE, up))
+    time.sleep(0.15)
+
+
+def double_click_client(hwnd: int, x: float, y: float) -> None:
+    if not activate(hwnd):
+        raise RuntimeError("目标窗口无法切到前台")
+    left, top, _w, _h = client_rect(hwnd)
+    user32.SetCursorPos(left + int(x), top + int(y))
+    time.sleep(0.05)
+    down = _INPUTUNION(mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTDOWN, 0, 0))
+    up = _INPUTUNION(mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0))
+    for _ in range(2):
+        _send_inputs(INPUT(INPUT_MOUSE, down))
+        time.sleep(0.04)
+        _send_inputs(INPUT(INPUT_MOUSE, up))
+        time.sleep(0.06)
     time.sleep(0.15)
 
 

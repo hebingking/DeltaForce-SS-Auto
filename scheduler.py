@@ -191,6 +191,11 @@ class ScheduleManager:
                     reason, account_keys
                 )
                 return
+            if phase == "weekly":
+                completed_any = self._run_weekly_phase(
+                    reason, account_keys
+                )
+                return
             if phase == "exchange":
                 completed_any = self._run_exchange_only_phase(
                     reason, account_keys
@@ -429,6 +434,47 @@ class ScheduleManager:
             if now < at <= now + window:
                 return False
         return True
+
+    def _run_weekly_phase(self, reason: str, account_keys) -> bool:
+        self.log(f"[sched] 执行周日领券测试（{reason}）")
+        if winutil.is_desktop_locked():
+            self.log("[sched] 当前为锁屏/安全桌面，跳过领券")
+            self.notify("领券未执行", "当前锁屏，未执行", error=True)
+            return False
+        accounts = self._selected_accounts(account_keys)
+        if not accounts:
+            self.log("[sched] 周日领券没有可执行账号")
+            self.notify("领券未执行", "没有可执行账号", error=True)
+            return False
+        self.log(
+            "[sched] 本次领券账号: "
+            + "、".join(a["label"] for a in accounts)
+        )
+        done_labels: list[str] = []
+        for account in accounts:
+            cancel.check()
+            try:
+                result = self.launcher.run_weekly(account)
+                done_labels.append(account["label"])
+                self.log(
+                    f"[sched] {account['label']} 领券结果: {result}"
+                )
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(
+                    f"[sched] {account['label']} 领券失败: {exc}"
+                )
+                self.notify(
+                    f"{account['label']} 领券失败", str(exc), error=True
+                )
+        if done_labels:
+            self.notify("周日领券完成", "、".join(done_labels))
+        else:
+            self.notify(
+                "周日领券未执行", "全部账号失败或未执行", error=True
+            )
+        return bool(done_labels)
 
     def _run_exchange_only_phase(self, reason: str, account_keys) -> bool:
         self.log(f"[sched] 执行仅兑换（{reason}）")

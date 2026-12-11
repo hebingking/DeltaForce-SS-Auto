@@ -119,6 +119,10 @@
       }
     ]
   },
+  "weekly_claim": {
+    "enabled": true,
+    "weekday": 6
+  },
   "quartermaster": {
     "enabled": true,
     "accounts": {
