@@ -9,6 +9,7 @@ from pathlib import Path
 import cancel
 import winutil
 from cancel import RunCancelled
+from exchange import PRICE_SIGN_RE, detect_price_change
 from ocr_backend import normalize
 from reader import BASE_DIR, Reader, find_line
 from workshop import Workshop
@@ -630,6 +631,8 @@ class QuartermasterRunner:
                 return "failed", snapshot
             if "已售罄" in text:
                 return "sold_out", snapshot
+            if "预估兑换成本" in text or PRICE_SIGN_RE.search(text):
+                return "price_modal", snapshot
             confirm = None
             for label in ("确认", "确定"):
                 confirm = find_line(
@@ -898,6 +901,37 @@ class QuartermasterRunner:
             )
             self._click(game, button)
             state, first_snapshot = self._wait_first_exchange_click(game)
+            if state == "price_modal":
+                change, evidence = detect_price_change(
+                    first_snapshot[0], first_snapshot[1]
+                )
+                self.log(
+                    f"[quartermaster] {name} 涨跌判断: {change}（{evidence}）"
+                )
+                if change == "up":
+                    self._save_fail(game, name)
+                    winutil.press_key("escape")
+                    time.sleep(1.0)
+                    self._record(account_key, item, target, "price_up")
+                    return {
+                        "item": name,
+                        "ok": False,
+                        "quantity": target,
+                        "limit": limit,
+                        "skipped": "price_up",
+                    }
+                self._save_fail(game, name)
+                winutil.press_key("escape")
+                time.sleep(1.0)
+                self._record(account_key, item, target, "price_modal")
+                return {
+                    "item": name,
+                    "ok": False,
+                    "quantity": target,
+                    "limit": limit,
+                    "skipped": "price_modal",
+                    "error": "兑换确认弹窗未处理",
+                }
             if state == "ok":
                 first_detail = self._detail_text(
                     first_snapshot[1], first_snapshot[0].size

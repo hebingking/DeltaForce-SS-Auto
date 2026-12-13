@@ -48,6 +48,7 @@ class Launcher:
         self.quartermaster = QuartermasterRunner(config, logger, self.reader)
         self.weekly_claim = WeeklyClaimRunner(config, logger, self.reader)
         self.secrets = SecretStore()
+        self._teqin_snapshot = None
         self.session_path = BASE_DIR / "wegame_session.json"
 
     def run(self, account: dict | None = None, on_read=None) -> dict:
@@ -71,7 +72,7 @@ class Launcher:
                 self.log(f"[launcher] 领取/制作流程失败: {exc}")
         cancel.check()
         self._ensure_teqin_page(game, "读取倒计时")
-        result = self.reader.read(game)
+        result = self.reader.read(game, snapshot=self._teqin_snapshot)
         cancel.check()
         self.log(
             "[launcher] 读取结果: "
@@ -156,7 +157,7 @@ class Launcher:
 
         cancel.check()
         self._ensure_teqin_page(game, "读取倒计时")
-        result = self.reader.read(game)
+        result = self.reader.read(game, snapshot=self._teqin_snapshot)
         cancel.check()
         self.log(
             "[launcher] 读取结果: "
@@ -269,7 +270,7 @@ class Launcher:
                 self.log("[launcher] 制造功能未启用，仅读取倒计时")
             cancel.check()
             self._ensure_teqin_page(game, "读取倒计时")
-            result = self.reader.read(game)
+            result = self.reader.read(game, snapshot=self._teqin_snapshot)
             cancel.check()
             self.log(
                 "[launcher] 读取结果: "
@@ -1410,14 +1411,20 @@ class Launcher:
             time.sleep(0.5)
         self.log("[wegame] WeGame 窗口关闭超时（可能弹出了确认框）")
 
-    def _ocr(self, window: winutil.WindowInfo):
+    def _ocr_snapshot(self, window: winutil.WindowInfo):
         cancel.check()
         try:
-            image, lines = self.reader.ocr(window)
-            return image.size, lines
+            return self.reader.ocr(window)
         except Exception as exc:
             self.log(f"[launcher] OCR 失败: {exc}")
+            return None
+
+    def _ocr(self, window: winutil.WindowInfo):
+        snapshot = self._ocr_snapshot(window)
+        if snapshot is None:
             return None, []
+        image, lines = snapshot
+        return image.size, lines
 
     @staticmethod
     def _text(lines) -> str:
@@ -2361,45 +2368,53 @@ class Launcher:
             self._dump_game_page(game, "exchange_recover_fail")
             return False
 
+    def _is_teqin_snapshot(self, snapshot) -> bool:
+        image, lines = snapshot
+        return bool(lines) and self._is_teqin_page(lines, image.size[1])
+
     def _ensure_teqin_page(self, game, stage: str) -> bool:
-        size, lines = self._ocr(game)
-        if size is not None and lines and self._is_teqin_page(
-            lines, size[1]
-        ):
+        """确认特勤处页面；成功时保存校验过的帧供读取复用。"""
+        self._teqin_snapshot = None
+        snapshot = self._ocr_snapshot(game)
+        if snapshot is not None and self._is_teqin_snapshot(snapshot):
+            self._teqin_snapshot = snapshot
             return True
-        if size is not None and lines:
-            nav = find_line(lines, "特勤处", y_max=size[1] * 0.12)
+        if snapshot is not None:
+            image, lines = snapshot
+            nav = find_line(lines, "特勤处", y_max=image.size[1] * 0.12)
             if nav is not None:
                 self.log(f"[launcher] {stage}前点击顶部「特勤处」")
                 self._click(game, nav)
                 deadline = time.time() + 8
                 while time.time() < deadline:
-                    size, lines = self._ocr(game)
+                    snapshot = self._ocr_snapshot(game)
                     if (
-                        size is not None
-                        and lines
-                        and self._is_teqin_page(lines, size[1])
+                        snapshot is not None
+                        and self._is_teqin_snapshot(snapshot)
                     ):
+                        self._teqin_snapshot = snapshot
                         return True
                     time.sleep(0.8)
-        if size is not None and lines:
+        if snapshot is not None:
+            image, lines = snapshot
             enter = find_line(
-                lines, "进入特勤处", y_min=size[1] * 0.65
+                lines, "进入特勤处", y_min=image.size[1] * 0.65
             )
             if enter is not None:
                 self.log(f"[launcher] {stage}前点击「进入特勤处」")
                 self._click(game, enter)
                 deadline = time.time() + 8
                 while time.time() < deadline:
-                    size, lines = self._ocr(game)
+                    snapshot = self._ocr_snapshot(game)
                     if (
-                        size is not None
-                        and lines
-                        and self._is_teqin_page(lines, size[1])
+                        snapshot is not None
+                        and self._is_teqin_snapshot(snapshot)
                     ):
+                        self._teqin_snapshot = snapshot
                         return True
                     time.sleep(0.8)
-        if size is not None and lines:
+        if snapshot is not None:
+            image, lines = snapshot
             text = self._text(lines)
             if (
                 "前往游玩" not in text
@@ -2420,22 +2435,23 @@ class Launcher:
                 )
                 winutil.press_key("escape")
                 time.sleep(1.2)
-                size, lines = self._ocr(game)
-                if size is not None and lines:
+                snapshot = self._ocr_snapshot(game)
+                if snapshot is not None:
+                    image, lines = snapshot
                     enter = find_line(
-                        lines, "进入特勤处", y_min=size[1] * 0.3
+                        lines, "进入特勤处", y_min=image.size[1] * 0.3
                     )
                     if enter is not None:
                         self.log(f"[launcher] {stage}前点击「进入特勤处」")
                         self._click(game, enter)
                         deadline = time.time() + 8
                         while time.time() < deadline:
-                            size, lines = self._ocr(game)
+                            snapshot = self._ocr_snapshot(game)
                             if (
-                                size is not None
-                                and lines
-                                and self._is_teqin_page(lines, size[1])
+                                snapshot is not None
+                                and self._is_teqin_snapshot(snapshot)
                             ):
+                                self._teqin_snapshot = snapshot
                                 return True
                             time.sleep(0.8)
         self.log(f"[launcher] {stage}前页面不是特勤处，尝试重新进入")

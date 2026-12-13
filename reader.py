@@ -144,10 +144,20 @@ class Reader:
         window: winutil.WindowInfo | None = None,
         click_tab: bool = True,
         debug_dir: str | Path | None = None,
+        snapshot: tuple[Image.Image, list[OcrLine]] | None = None,
     ) -> dict:
         window = window or self.find_game()
         if not window:
             raise ReaderError("三角洲进程未运行")
+
+        if snapshot is not None:
+            image, lines = snapshot
+            parsed = self._parse(lines, image.size)
+            if parsed is not None:
+                if debug_dir:
+                    self._save_debug(image, lines, parsed, debug_dir)
+                return self._build_result(window, image, parsed)
+            self.log("[reader] 复用页面快照未解析出工位，重新截图")
 
         last_image: Image.Image | None = None
         last_lines: list[OcrLine] = []
@@ -159,21 +169,9 @@ class Reader:
             last_image, last_lines = image, lines
             parsed = self._parse(lines, image.size)
             if parsed is not None:
-                idle = [
-                    name
-                    for name in self.config["stations"]
-                    if name not in parsed
-                ]
-                result = {
-                    "captured_at": datetime.now().isoformat(timespec="seconds"),
-                    "window": {"title": window.title, "exe": window.exe_path},
-                    "client_size": list(image.size),
-                    "timers": parsed,
-                    "idle_stations": idle,
-                }
                 if debug_dir:
                     self._save_debug(image, lines, parsed, debug_dir)
-                return result
+                return self._build_result(window, image, parsed)
 
             text = "".join(normalize(line.text) for line in lines)
             if any(keyword in text for keyword in LOGIN_KEYWORDS):
@@ -213,6 +211,18 @@ class Reader:
         if debug_dir and last_image is not None:
             self._save_debug(last_image, last_lines, None, debug_dir)
         raise ReaderError("未识别到四个工位倒计时，请确认停在特勤处页面")
+
+    def _build_result(self, window, image, parsed: dict[str, dict]) -> dict:
+        idle = [
+            name for name in self.config["stations"] if name not in parsed
+        ]
+        return {
+            "captured_at": datetime.now().isoformat(timespec="seconds"),
+            "window": {"title": window.title, "exe": window.exe_path},
+            "client_size": list(image.size),
+            "timers": parsed,
+            "idle_stations": idle,
+        }
 
     def _parse(
         self, lines: list[OcrLine], size: tuple[int, int]

@@ -40,12 +40,14 @@ class Workshop:
         if len(labels) < len(self.config["stations"]):
             raise WorkshopError("特勤处工位标签不完整，无法开始领取/制作")
 
-        producing = set(
-            self.reader._assign_timers(labels, self._timers(lines), size[1]).keys()
+        timers = self.reader._assign_timers(
+            labels, self._timers(lines), size[1]
         )
+        producing = set(timers.keys())
         self.log(f"[craft] 生产中的工位: {sorted(producing) or '无'}")
 
         results: list[dict] = []
+        opened = False
         for station in self.config["stations"]:
             cancel.check()
             item = self.items.get(station, {})
@@ -58,22 +60,37 @@ class Workshop:
                 )
                 continue
 
+            opened = True
             results.append(self._run_station(game, station, item))
 
-        self._back_to_teqin(game)
-        results.extend(
-            self._wait_and_run(game, results, wait_seconds, producing)
+        if opened:
+            self._back_to_teqin(game)
+        extra = self._wait_and_run(
+            game,
+            results,
+            wait_seconds,
+            producing,
+            # 未打开过工位时页面没有变化，可直接用开工快照预判等待
+            initial_timers=None if opened else timers,
         )
-        self._back_to_teqin(game)
+        results.extend(extra)
+        if opened or extra:
+            self._back_to_teqin(game)
         self.log(f"[craft] 本轮结果: {results}")
         return results
 
     def _wait_and_run(
-        self, game, results, wait_seconds: float, producing_at_start: set
+        self, game, results, wait_seconds: float, producing_at_start: set,
+        initial_timers: dict | None = None,
     ) -> list[dict]:
         """对即将完成的工位做会话内等待，到点后立即处理。"""
         budget = max(0.0, float(wait_seconds or 0))
         if budget <= 3:
+            return []
+        if initial_timers is not None and all(
+            data["seconds"] > budget for data in initial_timers.values()
+        ):
+            # 全部工位都超出等待预算，不必再截屏
             return []
         processed = {
             item["station"]

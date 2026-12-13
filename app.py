@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -49,6 +50,46 @@ def setup_logging() -> logging.Logger:
 def emit(text: str) -> None:
     if sys.stdout is not None:
         print(text)
+
+
+DEBUG_KEEP_DAYS = 7
+
+
+def cleanup_debug_files(days: int = DEBUG_KEEP_DAYS) -> int:
+    debug_dir = BASE_DIR / "logs" / "debug"
+    if not debug_dir.exists():
+        return 0
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for path in debug_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def start_debug_cleanup(log, days: int = DEBUG_KEEP_DAYS) -> None:
+    def loop() -> None:
+        while True:
+            time.sleep(24 * 3600)
+            try:
+                removed = cleanup_debug_files(days)
+                if removed:
+                    log(
+                        f"[logs] 每日清理 {days} 天前失败现场: "
+                        f"{removed} 个文件"
+                    )
+            except Exception as exc:
+                log(f"[logs] 清理失败现场失败: {exc}")
+
+    threading.Thread(
+        target=loop, daemon=True, name="debug-cleanup"
+    ).start()
 
 
 def beep_error() -> None:
@@ -201,6 +242,15 @@ def main() -> None:
         "[app] 阻止睡眠: "
         + ("开启" if config.get("prevent_sleep", True) else "关闭")
     )
+    try:
+        removed = cleanup_debug_files()
+        if removed:
+            log(
+                f"[logs] 启动清理 {DEBUG_KEEP_DAYS} 天前失败现场: "
+                f"{removed} 个文件"
+            )
+    except Exception as exc:
+        log(f"[logs] 启动清理失败现场失败: {exc}")
 
     if args.envcheck:
         from envcheck import run_env_check
@@ -323,6 +373,7 @@ def main() -> None:
     reader = Reader(config, log)
     launcher = Launcher(config, log, reader)
     schedule = ScheduleManager(config, launcher, log, base_dir=BASE_DIR)
+    start_debug_cleanup(log)
     tray_main(config, logger, reader, schedule)
 
 

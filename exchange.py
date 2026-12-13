@@ -36,6 +36,7 @@ EXCHANGE_FAILURE_WORDS = (
     "无法兑换",
 )
 PRICE_CHANGE_WORDS = ("更优惠", "涨价", "降价", "涨幅", "跌幅")
+PRICE_SIGN_RE = re.compile(r"[（(]\s*([+＋\-－−])\s*(\d{1,3})\s*[%％]\s*[）)]")
 DIALOG_MODAL_WORDS = (
     "清单",
     "军需处兑换",
@@ -107,6 +108,69 @@ def format_accounts_history(
         sections.append(f"【{account['label']}】")
         sections.append(format_today_history(entries, items, threshold))
     return "\n".join(sections)
+
+
+def count_color_pixels(image, line, kind: str) -> int:
+    pixels = image.load()
+    width, height = image.size
+    pad_x = max(6, int(line.height * 1.2))
+    pad_y = max(2, int(line.height * 0.4))
+    x0 = max(0, int(line.left) - pad_x)
+    x1 = min(width - 1, int(line.right) + pad_x)
+    y0 = max(0, int(line.top) - pad_y)
+    y1 = min(height - 1, int(line.bottom) + pad_y)
+    step_x = max(1, (x1 - x0) // 120)
+    step_y = max(1, (y1 - y0) // 24)
+    count = 0
+    for y in range(y0, y1 + 1, step_y):
+        for x in range(x0, x1 + 1, step_x):
+            r, g, b = pixels[x, y]
+            if max(r, g, b) - min(r, g, b) < 35:
+                continue
+            if kind == "red" and r > 110 and r > g + 30 and r > b + 30:
+                count += 1
+            elif kind == "green" and g > 100 and g > r + 30 and g > b + 10:
+                count += 1
+    return count
+
+
+def detect_price_change(image, lines) -> tuple[str, str]:
+    """返回 (up/down/unknown, 判断依据)；+ 号优先于颜色。"""
+    for line in lines:
+        match = PRICE_SIGN_RE.search(line.text)
+        if match:
+            sign, percent = match.group(1), match.group(2)
+            change = "up" if sign in "+＋" else "down"
+            return change, f"{sign}{percent}%"
+    for line in lines:
+        if "成本" not in line.text and "预估" not in line.text:
+            continue
+        match = re.search(r"([+＋\-－−])\s*(\d{1,3})\s*[%％]", line.text)
+        if match:
+            sign, percent = match.group(1), match.group(2)
+            change = "up" if sign in "+＋" else "down"
+            return change, f"{sign}{percent}%"
+    candidates = [
+        line
+        for line in lines
+        if "%" in line.text
+        or "％" in line.text
+        or any(word in normalize(line.text) for word in PRICE_CHANGE_WORDS)
+    ]
+    red = green = 0
+    for line in candidates:
+        red += count_color_pixels(image, line, "red")
+        green += count_color_pixels(image, line, "green")
+    if red >= 6 and red >= green * 1.3:
+        return "up", f"red={red}, green={green}"
+    if green >= 6 and green >= red * 1.3:
+        return "down", f"red={red}, green={green}"
+    text = "".join(normalize(line.text) for line in lines)
+    if "涨价" in text or "涨幅" in text:
+        return "up", "文字: 涨价/涨幅"
+    if "降价" in text or "更优惠" in text or "跌幅" in text:
+        return "down", "文字: 降价/更优惠/跌幅"
+    return "unknown", f"red={red}, green={green}"
 
 
 class ExchangeRunner:
@@ -406,7 +470,8 @@ class ExchangeRunner:
             self.log(f"[exchange] 保存页面丢失现场失败: {exc}")
 
     def _recover_entry(self, game) -> bool:
-        for _ in range(2):
+        unknown = 0
+        for _ in range(8):
             snapshot = self._snapshot(game)
             if snapshot is None:
                 time.sleep(1.0)
@@ -427,10 +492,16 @@ class ExchangeRunner:
                 self.log("[exchange] 关闭残留详情/弹窗后重试")
                 winutil.press_key("escape")
                 time.sleep(1.0)
+                unknown = 0
                 continue
             if self._market_nav(lines, size) is not None:
                 self.log("[exchange] 点击顶部交易行恢复")
                 return self._open_market(game)
+            unknown += 1
+            if unknown < 5:
+                # 结果弹窗刚关/页面切换时可能先出现空白帧，等渲染后再判断
+                time.sleep(0.8)
+                continue
             if self.recover_page is None:
                 return False
             self.log("[exchange] 页面不在特勤处/交易行，调用页面导航")
@@ -536,7 +607,22 @@ class ExchangeRunner:
             y_max=height * CARD_REGION[3],
         )
 
+    def _ensure_market_search(self, game) -> bool:
+        for _ in range(2):
+            snapshot = self._snapshot(game)
+            if snapshot is not None:
+                image, lines = snapshot
+                if self._search_page_ready(lines, image.size):
+                    return True
+            self._back_to_search(game)
+        snapshot = self._snapshot(game)
+        return snapshot is not None and self._search_page_ready(
+            snapshot[1], snapshot[0].size
+        )
+
     def _search_and_open(self, game, name: str) -> None:
+        if not self._ensure_market_search(game):
+            raise ExchangeError("交易行搜索页未就绪")
         self._search_text(game, name)
         if self._wait_card_and_click(game, name, 10):
             return
@@ -641,52 +727,13 @@ class ExchangeRunner:
 
     @staticmethod
     def _count_color(image, line, kind: str) -> int:
-        pixels = image.load()
-        width, height = image.size
-        pad_x = max(6, int(line.height * 1.2))
-        pad_y = max(2, int(line.height * 0.4))
-        x0 = max(0, int(line.left) - pad_x)
-        x1 = min(width - 1, int(line.right) + pad_x)
-        y0 = max(0, int(line.top) - pad_y)
-        y1 = min(height - 1, int(line.bottom) + pad_y)
-        step_x = max(1, (x1 - x0) // 120)
-        step_y = max(1, (y1 - y0) // 24)
-        count = 0
-        for y in range(y0, y1 + 1, step_y):
-            for x in range(x0, x1 + 1, step_x):
-                r, g, b = pixels[x, y]
-                if max(r, g, b) - min(r, g, b) < 35:
-                    continue
-                if kind == "red" and r > 110 and r > g + 30 and r > b + 30:
-                    count += 1
-                elif kind == "green" and g > 100 and g > r + 30 and g > b + 10:
-                    count += 1
-        return count
+        return count_color_pixels(image, line, kind)
 
     def _price_change(self, image, lines) -> str:
-        """红色=涨价（不可兑换），绿色=降价（才看折扣），无法判断时保守跳过。"""
-        candidates = [
-            line
-            for line in lines
-            if "%" in line.text
-            or "％" in line.text
-            or any(word in normalize(line.text) for word in PRICE_CHANGE_WORDS)
-        ]
-        red = green = 0
-        for line in candidates:
-            red += self._count_color(image, line, "red")
-            green += self._count_color(image, line, "green")
-        self.log(f"[exchange] 涨跌颜色像素: red={red}, green={green}")
-        if red >= 6 and red >= green * 1.3:
-            return "up"
-        if green >= 6 and green >= red * 1.3:
-            return "down"
-        text = self._text(lines)
-        if "涨价" in text or "涨幅" in text:
-            return "up"
-        if "降价" in text or "更优惠" in text or "跌幅" in text:
-            return "down"
-        return "unknown"
+        """＋号/红色=涨价（不可兑换），－号/绿色=降价（才看折扣）。"""
+        change, evidence = detect_price_change(image, lines)
+        self.log(f"[exchange] 涨跌判断: {change}（{evidence}）")
+        return change
 
     def _find_modal_exchange(self, lines, size):
         width, height = size
@@ -757,18 +804,39 @@ class ExchangeRunner:
         winutil.click_client(game.hwnd, button.cx, button.cy)
 
         modal = None
-        deadline = time.time() + 8
+        wait_started = time.time()
+        deadline = wait_started + 15
+        next_precise = wait_started + 4
         while time.time() < deadline:
-            snapshot = self._snapshot(game, DIALOG_REGION)
+            now = time.time()
+            precise = now >= next_precise
+            if precise:
+                next_precise = now + 6
+            snapshot = self._snapshot(
+                game, DIALOG_REGION, fast=not precise
+            )
             if snapshot is not None:
                 image, lines = snapshot
                 text = self._text(lines)
-                if "军需处兑换" in text or "预估兑换成本" in text:
+                if (
+                    "军需处兑换" in text
+                    or "预估兑换成本" in text
+                    or PRICE_SIGN_RE.search(text)
+                ):
                     modal = (image, lines)
+                    elapsed = time.time() - wait_started
+                    if elapsed > 8:
+                        self.log(
+                            f"[exchange] 兑换弹窗延迟 {elapsed:.1f}s 才识别到"
+                        )
                     break
             time.sleep(0.8)
         if modal is None:
-            self.log("[exchange] 点击兑换后没有弹窗（按钮应为置灰），跳过")
+            self.log("[exchange] 点击兑换后 15 秒内未识别到弹窗，保存现场")
+            full = self._snapshot(game, None, fast=False)
+            if full is not None:
+                self._dump_page_lost("exchange_no_modal", full[0], full[1])
+            self.log("[exchange] 按按钮置灰处理，跳过")
             self._back_to_search(game)
             self.log(f"[exchange] {name} 耗时 {time.time() - started:.1f}s（跳过）")
             return {"item": name, "ok": False, "skipped": "disabled"}
@@ -797,7 +865,7 @@ class ExchangeRunner:
             if snapshot is not None:
                 image, lines = snapshot
         if change == "up":
-            self.log("[exchange] 红色涨价，不兑换")
+            self.log("[exchange] 价格上涨，不兑换")
             winutil.press_key("escape")
             time.sleep(1.0)
             self._back_to_search(game)
@@ -1128,7 +1196,8 @@ class ExchangeRunner:
         )
 
     def _back_to_search(self, game) -> None:
-        for _ in range(3):
+        unknown = 0
+        for _ in range(8):
             snapshot = self._snapshot(game)
             if snapshot is None:
                 time.sleep(0.8)
@@ -1171,14 +1240,21 @@ class ExchangeRunner:
                 )
                 winutil.click_client(game.hwnd, dismiss.cx, dismiss.cy)
                 time.sleep(0.9)
+                unknown = 0
                 continue
             if modal or any(
                 word in text for word in ("在售最低价", "挂单", "平均单价")
             ):
                 winutil.press_key("escape")
                 time.sleep(0.9)
+                unknown = 0
                 continue
-            self.log("[exchange] 未识别当前页面，停止 ESC 并重新定位")
+            unknown += 1
+            if unknown <= 4:
+                # 结果弹窗刚关/页面切换时可能先出现空白帧，等渲染后再判断
+                time.sleep(0.8)
+                continue
+            self.log("[exchange] 连续多帧未识别当前页面，停止 ESC 并重新定位")
             break
 
         snapshot = self._snapshot(game)
@@ -1196,6 +1272,26 @@ class ExchangeRunner:
                     snapshot[1], snapshot[0].size
                 ):
                     return
+            text = self._text(lines)
+            if any(
+                word in text for word in ("在售最低价", "挂单", "平均单价")
+            ):
+                # 详情页 ESC 一层就是搜索结果页，逐次确认，避免误退到大厅
+                for _ in range(4):
+                    winutil.press_key("escape")
+                    time.sleep(0.9)
+                    snapshot = self._snapshot(game)
+                    if snapshot is None:
+                        continue
+                    image, lines = snapshot
+                    if self._search_page_ready(lines, image.size):
+                        return
+                    text = self._text(lines)
+                    if not any(
+                        word in text
+                        for word in ("在售最低价", "挂单", "平均单价", "清单")
+                    ) and not self._has_any(text, DIALOG_MODAL_WORDS):
+                        break
         if self.recover_page is not None:
             self.log("[exchange] 仍未回到交易行，调用页面导航")
             if self._recover_entry(game):
