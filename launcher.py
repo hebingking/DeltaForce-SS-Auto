@@ -7,6 +7,9 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 import cancel
 import winutil
 from accounts import (
@@ -16,7 +19,7 @@ from accounts import (
     get_accounts,
     parse_uid,
 )
-from arrange import ArrangeRunner
+from arrange import ArrangeRunner, TPL_DIR
 from arrange_flow import ArrangeFlowRunner
 from cancel import RunCancelled
 from exchange import ExchangeRunner
@@ -25,7 +28,6 @@ from quartermaster import QuartermasterRunner
 from reader import BASE_DIR, LOGIN_KEYWORDS, Reader, find_line, match_score
 from ticket_run import (
     TicketRunRunner,
-    anchor_warehouse_sort_button,
     is_16_10,
 )
 from weekly import WeeklyClaimRunner
@@ -38,6 +40,20 @@ class LaunchError(RuntimeError):
 
 class AccountSelectorError(LaunchError):
     pass
+
+
+# 仓库「整理仓库」是纯图标按钮（右侧仓库面板左下角的层叠图形，没有文字）：
+# 模板匹配（多尺度，适配不同分辨率）优先 → 比例坐标兜底 → 悬停确认浮窗文字「整理仓库」才点击。
+WAREHOUSE_SORT_ICON_TEMPLATE = "sort_warehouse_icon.png"
+WAREHOUSE_SORT_ICON_ROI = (0.60, 0.66, 0.72, 0.93)  # x0, x1, y0, y1
+WAREHOUSE_SORT_ICON_SCALES = tuple(round(0.70 + 0.05 * i, 2) for i in range(15))
+WAREHOUSE_SORT_ICON_THRESHOLD = 0.60
+# 悬停浮窗文字（实测浮窗：「整理仓库 / 单击进入整理模式 / 双击整理当前分页」）
+WAREHOUSE_SORT_TOOLTIP_KEYWORDS = ("整理仓库", "进入整理模式", "整理当前分页")
+# 图标位置比例（实测：16:10 2560×1600 图标中心 ≈(1608,1367)≈(0.628W,0.854H)；
+# 16:9 2560×1440 图标中心 ≈(1608,1207)≈(0.628W,0.838H)，x 比例一致、y 随高度上移）
+WAREHOUSE_SORT_RATIO_16_10 = (0.628, 0.854)
+WAREHOUSE_SORT_RATIO_16_9 = (0.628, 0.838)
 
 
 class Launcher:
@@ -636,6 +652,85 @@ class Launcher:
             "已选" in text and "箱子" in text
         )
 
+    @staticmethod
+    def _load_sort_icon_template():
+        path = TPL_DIR / WAREHOUSE_SORT_ICON_TEMPLATE
+        try:
+            data = np.fromfile(str(path), dtype=np.uint8)
+            return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+        except Exception:
+            return None
+
+    def _sort_icon_candidates(self, image) -> list[tuple[float, float, str]]:
+        """给出「整理仓库」图标候选点击点：模板匹配优先，其次按比例 16:10 / 16:9 兜底"""
+        W, H = image.size
+        cands: list[tuple[float, float, str]] = []
+        tpl = self._load_sort_icon_template()
+        if tpl is None:
+            self.log(
+                f"[warehouse] 缺少整理仓库图标模板（{TPL_DIR / WAREHOUSE_SORT_ICON_TEMPLATE}），"
+                "改用比例坐标"
+            )
+        else:
+            x0f, x1f, y0f, y1f = WAREHOUSE_SORT_ICON_ROI
+            x0, x1 = int(W * x0f), int(W * x1f)
+            y0, y1 = int(H * y0f), int(H * y1f)
+            bgr = np.asarray(image.convert("RGB"))[:, :, ::-1]
+            roi = cv2.cvtColor(bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+            best_score, best_center = -1.0, None
+            for scale in WAREHOUSE_SORT_ICON_SCALES:
+                th = int(round(tpl.shape[0] * scale))
+                tw = int(round(tpl.shape[1] * scale))
+                if th < 8 or tw < 8 or th >= roi.shape[0] or tw >= roi.shape[1]:
+                    continue
+                tpl_s = cv2.resize(
+                    tpl,
+                    (tw, th),
+                    interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
+                )
+                res = cv2.matchTemplate(roi, tpl_s, cv2.TM_CCOEFF_NORMED)
+                _, mx, _, loc = cv2.minMaxLoc(res)
+                if mx > best_score:
+                    best_score = mx
+                    best_center = (x0 + loc[0] + tw / 2.0, y0 + loc[1] + th / 2.0)
+            if best_center is not None and best_score >= WAREHOUSE_SORT_ICON_THRESHOLD:
+                self.log(
+                    f"[warehouse] 模板匹配整理仓库图标 @({best_center[0]:.0f},{best_center[1]:.0f})"
+                    f" score={best_score:.2f}"
+                )
+                cands.append((best_center[0], best_center[1], "模板匹配"))
+            else:
+                self.log(
+                    f"[warehouse] 模板匹配整理仓库图标失败（最高分 {best_score:.2f}），改用比例坐标"
+                )
+        if is_16_10(image.size):
+            ratios = (
+                (WAREHOUSE_SORT_RATIO_16_10, "16:10比例"),
+                (WAREHOUSE_SORT_RATIO_16_9, "16:9比例"),
+            )
+        else:
+            ratios = (
+                (WAREHOUSE_SORT_RATIO_16_9, "16:9比例"),
+                (WAREHOUSE_SORT_RATIO_16_10, "16:10比例"),
+            )
+        for (rx, ry), desc in ratios:
+            cands.append((W * rx, H * ry, desc))
+        return cands
+
+    def _confirm_sort_warehouse_hover(self, game, x: float, y: float) -> bool:
+        """鼠标移到候选点不点击，等浮窗出现并 OCR 确认有「整理仓库」文字"""
+        winutil.move_client(game.hwnd, x, y)
+        for _ in range(2):
+            time.sleep(0.7)
+            cancel.check()
+            snap = self._ocr_snapshot(game)
+            if snap is None:
+                continue
+            text = self._text(snap[1])
+            if any(k in text for k in WAREHOUSE_SORT_TOOLTIP_KEYWORDS):
+                return True
+        return False
+
     def _sort_warehouse(self, game) -> None:
         # 1) 从当前页（特勤处等）点击顶部「仓库」进入仓库
         deadline = time.time() + 12
@@ -674,23 +769,26 @@ class Launcher:
         if self._is_sort_mode(self._text(lines)):
             self.log("[warehouse] 已在整理模式")
         else:
-            W, H = image.size
-            px, py = W * 0.628, H * 0.858
-            if not is_16_10(image.size):
-                anchored = anchor_warehouse_sort_button(lines, image.size)
-                if anchored is not None:
-                    px, py = anchored
-                    self.log(
-                        f"[warehouse] 非16:10比例，按「安全箱」锚点定位"
-                        f"整理仓库按钮 @({px:.0f},{py:.0f})"
-                    )
-                else:
-                    self.log(
-                        "[warehouse] 非16:10比例但未识别到「安全箱」锚点，"
-                        "使用默认比例坐标"
-                    )
+            # 定位「整理仓库」图标：模板匹配 → 比例兜底，逐个悬停确认浮窗有「整理仓库」才点击
+            confirmed = None
+            for cx, cy, desc in self._sort_icon_candidates(image):
+                cancel.check()
+                self.log(
+                    f"[warehouse] 悬停候选点 @({cx:.0f},{cy:.0f})（{desc}）确认浮窗"
+                )
+                if self._confirm_sort_warehouse_hover(game, cx, cy):
+                    confirmed = (cx, cy, desc)
+                    break
+                self.log(
+                    f"[warehouse] 候选点 @({cx:.0f},{cy:.0f})（{desc}）未见「整理仓库」浮窗"
+                )
+            if confirmed is None:
+                raise LaunchError(
+                    "未能定位「整理仓库」按钮（悬停候选点均未出现「整理仓库」浮窗）"
+                )
+            px, py, desc = confirmed
             self.log(
-                f"[warehouse] 点击仓库面板「整理仓库」按钮 @({px:.0f},{py:.0f})"
+                f"[warehouse] 已确认「整理仓库」浮窗，点击 @({px:.0f},{py:.0f})（{desc}）"
             )
             winutil.click_client(game.hwnd, px, py)
             time.sleep(0.8)

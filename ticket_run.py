@@ -43,27 +43,6 @@ def _clamp_xy(x: float, y: float, size) -> tuple[float, float]:
     )
 
 
-def anchor_warehouse_sort_button(lines, size) -> tuple[float, float] | None:
-    """非 16:10 时按「安全箱」标题锚点推算仓库「整理仓库」图标按钮位置。
-
-    16:10 返回 None（调用方继续用固定比例 0.628/0.858，保持原行为不变）。
-    基准（1920×1200）：安全箱标题 (739,946)，按钮 (1206,1030)，偏移 +467/+84。
-    """
-    if is_16_10(size):
-        return None
-    anchor = None
-    for line in lines:
-        if "安全箱" in normalize(line.text):
-            anchor = line
-            break
-    if anchor is None:
-        return None
-    unit = anchor.height / 20.0 if anchor.height else size[0] / 1920.0
-    unit = max(0.5, min(3.0, unit))
-    x = anchor.cx + 467.0 * unit
-    y = anchor.cy + 84.0 * unit
-    return _clamp_xy(x, y, size)
-
 CALIBER_RE = re.compile(r"\d[.,]\d{1,2}\s*[xX×]\s*\d{2}")
 COUNTDOWN_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})")
 # 增强/放大 OCR 常把口径丢掉前导数字（如 "62x54R"、"2X54R"）或只认尾部（如 "4R"）
