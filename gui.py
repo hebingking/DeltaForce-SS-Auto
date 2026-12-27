@@ -186,6 +186,126 @@ class SettingsWindow:
             weekly_row, text="（手动测试用下方「周日领券(测试)」）"
         ).pack(side="left", padx=(8, 0))
 
+        ticket_row = ttk.Frame(rules)
+        ticket_row.pack(fill="x", pady=(4, 0))
+        self.ticket_enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            ticket_row,
+            text="空闲时自动跑制式套装（新兵券·火力方案1，直到 0/10）",
+            variable=self.ticket_enabled_var,
+        ).pack(side="left")
+        ttk.Label(ticket_row, text="距下次制造超过(小时)").pack(
+            side="left", padx=(12, 0)
+        )
+        self.ticket_hours_var = tk.StringVar(value="3.5")
+        ttk.Entry(
+            ticket_row, textvariable=self.ticket_hours_var, width=5
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            ticket_row, text="（手动测试用下方「制式套装(测试)」）"
+        ).pack(side="left", padx=(8, 0))
+
+        ticket_accounts_row = ttk.Frame(rules)
+        ticket_accounts_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(ticket_accounts_row, text="跑图账号").pack(side="left")
+        self.ticket_accounts_choices = ttk.Frame(ticket_accounts_row)
+        self.ticket_accounts_choices.pack(side="left", fill="x", expand=True)
+        self.ticket_account_vars: dict[str, tk.BooleanVar] = {}
+        ttk.Label(
+            ticket_accounts_row,
+            text="（自动空闲跑图只跑勾选的账号；点「制式套装(测试)」只测勾选的账号，不受上方总开关影响）",
+        ).pack(side="left", padx=(8, 0))
+
+        sort_row = ttk.Frame(rules)
+        sort_row.pack(fill="x", pady=(4, 0))
+        self.sort_warehouse_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            sort_row,
+            text="防具台制造后自动整理仓库（仓库→整理仓库→整理）",
+            variable=self.sort_warehouse_var,
+        ).pack(side="left")
+
+        sort_accounts_row = ttk.Frame(rules)
+        sort_accounts_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(sort_accounts_row, text="整理仓库账号").pack(side="left")
+        self.sort_accounts_choices = ttk.Frame(sort_accounts_row)
+        self.sort_accounts_choices.pack(side="left", fill="x", expand=True)
+        self.sort_account_vars: dict[str, tk.BooleanVar] = {}
+
+        arrange_flow_row = ttk.Frame(rules)
+        arrange_flow_row.pack(fill="x", pady=(4, 0))
+        self.arrange_flow_auto_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            arrange_flow_row,
+            text="防具台制作达标后自动整备全流程",
+            variable=self.arrange_flow_auto_var,
+            command=self._on_arrange_flow_auto_toggled,
+        ).pack(side="left")
+        ttk.Label(arrange_flow_row, text="防具台成功制作次数").pack(
+            side="left", padx=(12, 0)
+        )
+        self.arrange_flow_target_var = tk.StringVar(value="4")
+        ttk.Entry(
+            arrange_flow_row, textvariable=self.arrange_flow_target_var, width=4
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(arrange_flow_row, text="距下次制造超过(小时)").pack(
+            side="left", padx=(12, 0)
+        )
+        self.arrange_flow_hours_var = tk.StringVar(value="1")
+        ttk.Entry(
+            arrange_flow_row, textvariable=self.arrange_flow_hours_var, width=4
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            arrange_flow_row,
+            text="（只自动跑下方勾选的整备账号；全空闲不处理）",
+        ).pack(side="left", padx=(8, 0))
+
+        arrange_pak_row = ttk.Frame(rules)
+        arrange_pak_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(arrange_pak_row, text="整备 pak 目录").pack(side="left")
+        self.arrange_pak_dir_var = tk.StringVar(value="")
+        self.arrange_pak_entry = ttk.Entry(
+            arrange_pak_row, textvariable=self.arrange_pak_dir_var
+        )
+        self.arrange_pak_entry.pack(
+            side="left", fill="x", expand=True, padx=(4, 4)
+        )
+        ttk.Button(
+            arrange_pak_row, text="浏览", command=self._browse_pak_dir
+        ).pack(side="left")
+        ttk.Label(
+            arrange_pak_row,
+            text="（如 …\\DeltaForce\\PackContent\\Paks，换电脑路径不同；未填会弹窗提示）",
+        ).pack(side="left", padx=(6, 0))
+
+        arrange_accounts_row = ttk.Frame(rules)
+        arrange_accounts_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(arrange_accounts_row, text="整备账号").pack(side="left")
+        self.arrange_accounts_choices = ttk.Frame(arrange_accounts_row)
+        self.arrange_accounts_choices.pack(side="left", fill="x", expand=True)
+        self.arrange_account_vars: dict[str, tk.BooleanVar] = {}
+        ttk.Label(
+            arrange_accounts_row,
+            text="（测试按钮只执行勾选的账号，不受上方自动总开关影响）",
+        ).pack(side="left", padx=(8, 0))
+
+        ticket_gate_row = ttk.Frame(rules)
+        ticket_gate_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(ticket_gate_row, text="新兵券恢复周期(小时/张)").pack(side="left")
+        self.ticket_recover_var = tk.StringVar(value="4")
+        ttk.Entry(
+            ticket_gate_row, textvariable=self.ticket_recover_var, width=4
+        ).pack(side="left", padx=(4, 16))
+        ttk.Label(ticket_gate_row, text="自动跑图最低新兵券(张)").pack(side="left")
+        self.ticket_min_vouchers_var = tk.StringVar(value="5")
+        ttk.Entry(
+            ticket_gate_row, textvariable=self.ticket_min_vouchers_var, width=4
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            ticket_gate_row,
+            text="（低于该值只记录预计恢复时间不自动跑；手动测试不受限）",
+        ).pack(side="left", padx=(8, 0))
+
         self.exit_after_var = tk.BooleanVar(value=True)
         self.close_wegame_var = tk.BooleanVar(value=False)
         self.close_wegame_delay_var = tk.StringVar(value="5")
@@ -409,6 +529,21 @@ class SettingsWindow:
             text="周日领券(测试)",
             command=self._run_weekly_test,
         ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            manual,
+            text="制式套装(测试)",
+            command=self._run_ticket_test,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            manual,
+            text="整备(测试)",
+            command=self._run_arrange_test,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            manual,
+            text="整备全流程(测试)",
+            command=self._run_arrange_flow_test,
+        ).pack(side="left", padx=(6, 0))
 
         today_frame = ttk.LabelFrame(main, text="今日兑换（交易行）", padding=8)
         today_frame.pack(fill="x", pady=(8, 0))
@@ -495,6 +630,35 @@ class SettingsWindow:
                 )
             )
         )
+        ticket = self.config.get("ticket_run", {}) or {}
+        self.ticket_enabled_var.set(bool(ticket.get("enabled", False)))
+        self.ticket_hours_var.set(str(ticket.get("min_free_hours", 3.5)))
+        self.ticket_recover_var.set(str(ticket.get("recover_hours", 4)))
+        self.ticket_min_vouchers_var.set(
+            str(ticket.get("min_vouchers_to_run", 5))
+        )
+        ticket_accounts = ticket.get("accounts") or {}
+        for key, var in self.ticket_account_vars.items():
+            var.set(bool(ticket_accounts.get(key, True)))
+        warehouse_sort = self.config.get("warehouse_sort", {}) or {}
+        self.sort_warehouse_var.set(bool(warehouse_sort.get("enabled", False)))
+        sort_accounts = warehouse_sort.get("accounts") or {}
+        for key, var in self.sort_account_vars.items():
+            var.set(bool(sort_accounts.get(key, True)))
+        arrange_accounts = (self.config.get("arrange", {}) or {}).get("accounts") or {}
+        for key, var in self.arrange_account_vars.items():
+            var.set(bool(arrange_accounts.get(key, True)))
+        arrange_flow = self.config.get("arrange_flow", {}) or {}
+        self.arrange_flow_auto_var.set(
+            bool(arrange_flow.get("auto_enabled", False))
+        )
+        self.arrange_flow_target_var.set(
+            str(arrange_flow.get("craft_success_target", 4))
+        )
+        self.arrange_flow_hours_var.set(
+            str(arrange_flow.get("min_free_hours", 1))
+        )
+        self.arrange_pak_dir_var.set(str(arrange_flow.get("pak_dir") or ""))
         exchange = self.config.get("exchange", {})
         self.exchange_enabled_var.set(bool(exchange.get("enabled", True)))
         self.exchange_discount_var.set(
@@ -790,11 +954,20 @@ class SettingsWindow:
         self._clear_frame(self.accounts_choices)
         self._clear_frame(self.exchange_accounts_choices)
         self._clear_frame(self.qm_accounts_choices)
+        self._clear_frame(self.sort_accounts_choices)
+        self._clear_frame(self.arrange_accounts_choices)
+        self._clear_frame(self.ticket_accounts_choices)
         self.account_vars.clear()
         self.exchange_account_vars.clear()
         self.quartermaster_account_vars.clear()
+        self.sort_account_vars.clear()
+        self.arrange_account_vars.clear()
+        self.ticket_account_vars.clear()
         exchange_cfg = (self.config.get("exchange") or {}).get("accounts") or {}
         qm_cfg = (self.config.get("quartermaster") or {}).get("accounts") or {}
+        sort_cfg = (self.config.get("warehouse_sort") or {}).get("accounts") or {}
+        arrange_cfg = (self.config.get("arrange") or {}).get("accounts") or {}
+        ticket_cfg = (self.config.get("ticket_run") or {}).get("accounts") or {}
         for item in items:
             key = str(item.get("key") or "")
             label = str(item.get("label") or key)
@@ -823,11 +996,40 @@ class SettingsWindow:
                 text=label,
                 variable=qm_var,
             ).pack(side="left", padx=(8, 0))
+            sort_var = tk.BooleanVar(value=bool(sort_cfg.get(key, True)))
+            self.sort_account_vars[key] = sort_var
+            ttk.Checkbutton(
+                self.sort_accounts_choices,
+                text=label,
+                variable=sort_var,
+            ).pack(side="left", padx=(8, 0))
+            arrange_var = tk.BooleanVar(
+                value=bool(arrange_cfg.get(key, True))
+            )
+            self.arrange_account_vars[key] = arrange_var
+            ttk.Checkbutton(
+                self.arrange_accounts_choices,
+                text=label,
+                variable=arrange_var,
+            ).pack(side="left", padx=(8, 0))
+            ticket_var = tk.BooleanVar(
+                value=bool(ticket_cfg.get(key, True))
+            )
+            self.ticket_account_vars[key] = ticket_var
+            ttk.Checkbutton(
+                self.ticket_accounts_choices,
+                text=label,
+                variable=ticket_var,
+                command=lambda k=key: self._on_ticket_account_toggled(k),
+            ).pack(side="left", padx=(8, 0))
         if not items:
             for frame in (
                 self.accounts_choices,
                 self.exchange_accounts_choices,
                 self.qm_accounts_choices,
+                self.sort_accounts_choices,
+                self.arrange_accounts_choices,
+                self.ticket_accounts_choices,
             ):
                 ttk.Label(frame, text="（暂无账号）").pack(side="left", padx=(8, 0))
 
@@ -842,6 +1044,21 @@ class SettingsWindow:
         quartermaster["accounts"] = {
             key: bool(var.get())
             for key, var in self.quartermaster_account_vars.items()
+        }
+        warehouse_sort = self.config.setdefault("warehouse_sort", {})
+        warehouse_sort["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.sort_account_vars.items()
+        }
+        arrange = self.config.setdefault("arrange", {})
+        arrange["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.arrange_account_vars.items()
+        }
+        ticket = self.config.setdefault("ticket_run", {})
+        ticket["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.ticket_account_vars.items()
         }
 
     def _open_account_manager(self) -> None:
@@ -882,6 +1099,21 @@ class SettingsWindow:
             full_run_gap = float(
                 self.full_run_gap_var.get().strip() or "0"
             )
+            ticket_hours = float(
+                self.ticket_hours_var.get().strip() or "3.5"
+            )
+            ticket_recover = float(
+                self.ticket_recover_var.get().strip() or "4"
+            )
+            ticket_min_vouchers = int(
+                self.ticket_min_vouchers_var.get().strip() or "5"
+            )
+            arrange_flow_target = int(
+                self.arrange_flow_target_var.get().strip() or "4"
+            )
+            arrange_flow_hours = float(
+                self.arrange_flow_hours_var.get().strip() or "1"
+            )
             qm_limit_text = self.quartermaster_max_total_var.get().strip()
             qm_limit = int(qm_limit_text) if qm_limit_text else None
             qm_restock_buffer = int(
@@ -920,13 +1152,25 @@ class SettingsWindow:
                 raise ValueError
             if not (0 <= inline_wait <= 600):
                 raise ValueError
+            if not (0 <= ticket_hours <= 24):
+                raise ValueError
+            if not (0.1 <= ticket_recover <= 48):
+                raise ValueError
+            if not (1 <= ticket_min_vouchers <= 10):
+                raise ValueError
+            if not (1 <= arrange_flow_target <= 20):
+                raise ValueError
+            if not (0 <= arrange_flow_hours <= 24):
+                raise ValueError
         except ValueError:
             messagebox.showerror(
                 "配置错误",
                 "缓冲 / 提前量 / 游戏内等待 / 上限 / 补跑窗口 / 折扣 / "
-                "关闭延迟 / 合并间隔必须是数字；提前量 0–300 秒、"
-                "游戏内等待 0–600 秒，其它不能为负；军需处物品格式为 "
-                "部门|分类|物品|数量（多条用 ; 分隔，数量可写 max）",
+                "关闭延迟 / 合并间隔 / 跑图空闲阈值必须是数字；提前量 0–300 秒、"
+                "游戏内等待 0–600 秒、跑图空闲阈值 0–24 小时，其它不能为负；"
+                "新兵券恢复周期 0.1–48 小时、最低券数 1–10 张；"
+                "自动整备次数 1–20 次、空闲阈值 0–24 小时；"
+                "军需处物品格式为 部门|分类|物品|数量（多条用 ; 分隔，数量可写 max）",
             )
             return
 
@@ -952,6 +1196,38 @@ class SettingsWindow:
             self.weekly_enabled_var.get()
         )
         self.config["weekly_claim"].setdefault("weekday", 6)
+        self.config.setdefault("ticket_run", {})
+        self.config["ticket_run"]["enabled"] = bool(
+            self.ticket_enabled_var.get()
+        )
+        self.config["ticket_run"]["min_free_hours"] = ticket_hours
+        self.config["ticket_run"]["recover_hours"] = ticket_recover
+        self.config["ticket_run"]["min_vouchers_to_run"] = ticket_min_vouchers
+        self.config["ticket_run"]["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.ticket_account_vars.items()
+        }
+        self.config.setdefault("warehouse_sort", {})
+        self.config["warehouse_sort"]["enabled"] = bool(
+            self.sort_warehouse_var.get()
+        )
+        self.config["warehouse_sort"]["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.sort_account_vars.items()
+        }
+        self.config.setdefault("arrange", {})["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.arrange_account_vars.items()
+        }
+        self.config.setdefault("arrange_flow", {})
+        self.config["arrange_flow"]["auto_enabled"] = bool(
+            self.arrange_flow_auto_var.get()
+        )
+        self.config["arrange_flow"]["craft_success_target"] = arrange_flow_target
+        self.config["arrange_flow"]["min_free_hours"] = arrange_flow_hours
+        self.config["arrange_flow"]["pak_dir"] = (
+            self.arrange_pak_dir_var.get().strip()
+        )
         for account_item in self.config.get("accounts", {}).get("items", []):
             account_key = str(account_item.get("key") or "")
             if account_key in self.account_vars:
@@ -1218,6 +1494,161 @@ class SettingsWindow:
             "已开始周日领券测试（会启动游戏并真实领取，忽略周日限制）"
         )
 
+    def _on_ticket_account_toggled(self, key: str) -> None:
+        """勾选跑图账号时：该账号未填局内昵称（游戏名字）→ 弹窗提示，确认后打开账号管理。"""
+        var = self.ticket_account_vars.get(key)
+        if var is None or not var.get():
+            return
+        item = next(
+            (
+                it
+                for it in self.config.get("accounts", {}).get("items", [])
+                if str(it.get("key") or "") == key
+            ),
+            None,
+        )
+        if item is None or str(item.get("game_name") or "").strip():
+            return
+        label = str(item.get("label") or key)
+        messagebox.showinfo(
+            "局内昵称未配置",
+            f"账号「{label}」未在「账号管理」配置局内昵称（游戏名字），\n"
+            "请先填写后再跑制式套装。",
+            parent=self.root,
+        )
+        self._open_account_manager()
+
+    def _run_ticket_test(self) -> None:
+        # 测试只按「跑图账号」勾选执行；不受「空闲时自动跑制式套装」总开关影响
+        keys = [
+            key for key, var in self.ticket_account_vars.items() if var.get()
+        ]
+        if self.ticket_account_vars and not keys:
+            messagebox.showerror(
+                "跑图账号未选择",
+                "至少勾选一个「跑图账号」（QQ 或 微信）",
+                parent=self.root,
+            )
+            return
+        missing: list[str] = []
+        for item in self.config.get("accounts", {}).get("items", []):
+            key = str(item.get("key") or "")
+            var = self.ticket_account_vars.get(key)
+            if var is None or not var.get():
+                continue
+            if not str(item.get("game_name") or "").strip():
+                missing.append(str(item.get("label") or key))
+        if missing:
+            messagebox.showinfo(
+                "局内昵称未配置",
+                "以下账号未在「账号管理」配置局内昵称（游戏名字）：\n"
+                + "、".join(missing)
+                + "\n\n请先在「账号管理」里填写后再测试。",
+                parent=self.root,
+            )
+            self._open_account_manager()
+            return
+        self.config.setdefault("ticket_run", {})
+        self.config["ticket_run"]["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.ticket_account_vars.items()
+        }
+        self.schedule.trigger_now(
+            "界面制式套装测试",
+            mode=self.schedule.mode,
+            account_keys=sorted(keys) if self.ticket_account_vars else None,
+            phase="ticket",
+        )
+        self._set_status(
+            "已开始制式套装跑图测试（只跑勾选的跑图账号，忽略空闲阈值与总开关，"
+            "直到新兵券 0/10 或 F12 取消）"
+        )
+
+    def _run_arrange_test(self) -> None:
+        """整备（测试）：只执行「整备账号」里勾选的账号。"""
+        keys = [
+            key for key, var in self.arrange_account_vars.items() if var.get()
+        ]
+        if self.arrange_account_vars and not keys:
+            messagebox.showerror(
+                "整备账号未选择",
+                "至少勾选一个「整备账号」（QQ 或 微信）",
+                parent=self.root,
+            )
+            return
+        self.config.setdefault("arrange", {})["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.arrange_account_vars.items()
+        }
+        self.schedule.trigger_now(
+            "界面整备测试",
+            mode=self.schedule.mode,
+            account_keys=sorted(keys) if self.arrange_account_vars else None,
+            phase="arrange",
+        )
+        self._set_status(
+            "已开始整备(测试)（只执行勾选的整备账号）：进仓库→装备胸挂/背包→双击子弹/红点→拖甲。"
+            "按 F12 可取消；失败截图见 logs/debug/arrange/"
+        )
+
+    def _browse_pak_dir(self) -> None:
+        path = filedialog.askdirectory(title="选择 DeltaForce 的 Paks 目录")
+        if path:
+            self.arrange_pak_dir_var.set(path.replace("/", "\\"))
+
+    def _prompt_pak_dir(self, reason: str) -> None:
+        messagebox.showinfo(
+            "整备 pak 目录未填写",
+            f"{reason}\n请先填写「整备 pak 目录」\n"
+            "（例如 …\\DeltaForce\\PackContent\\Paks，每台电脑路径可能不同）。",
+            parent=self.root,
+        )
+        try:
+            self.arrange_pak_entry.focus_set()
+        except Exception:
+            pass
+
+    def _on_arrange_flow_auto_toggled(self) -> None:
+        """勾选「自动整备全流程」时：未填写整备 pak 目录 → 弹窗提示并取消勾选。"""
+        if not self.arrange_flow_auto_var.get():
+            return
+        if self.arrange_pak_dir_var.get().strip():
+            return
+        self.arrange_flow_auto_var.set(False)
+        self._prompt_pak_dir("开启自动整备全流程前需要先填写整备 pak 目录。")
+
+    def _run_arrange_flow_test(self) -> None:
+        """整备全流程（测试）：确认配装→Alt+F4→WeGame 删资源包重启→仓库整备→重连收尾。"""
+        pak_dir = self.arrange_pak_dir_var.get().strip()
+        if not pak_dir:
+            self._prompt_pak_dir("执行整备全流程前需要先填写整备 pak 目录。")
+            return
+        keys = [
+            key for key, var in self.arrange_account_vars.items() if var.get()
+        ]
+        if self.arrange_account_vars and not keys:
+            messagebox.showerror(
+                "整备账号未选择",
+                "至少勾选一个「整备账号」（QQ 或 微信）",
+                parent=self.root,
+            )
+            return
+        self.config.setdefault("arrange", {})["accounts"] = {
+            key: bool(var.get())
+            for key, var in self.arrange_account_vars.items()
+        }
+        self.config.setdefault("arrange_flow", {})["pak_dir"] = pak_dir
+        self.schedule.trigger_now(
+            "界面整备全流程测试",
+            mode=self.schedule.mode,
+            account_keys=sorted(keys) if self.arrange_account_vars else None,
+            phase="arrange_flow",
+        )
+        self._set_status(
+            "已开始整备全流程(测试)：确认配装→选干员 Alt+F4→WeGame 删资源包重启→"
+            "仓库整备→重连入局。按 F12 可取消。"
+        )
+
     def _run_exchange_only(self) -> None:
         exchange = self.config.setdefault("exchange", {})
         exchange["enabled"] = bool(self.exchange_enabled_var.get())
@@ -1450,8 +1881,8 @@ class AccountManager:
 
         self.top = tk.Toplevel(window.root)
         self.top.title("账号管理")
-        self.top.geometry("820x650")
-        self.top.minsize(760, 600)
+        self.top.geometry("860x700")
+        self.top.minsize(800, 660)
         self.top.transient(window.root)
         self.top.grab_set()
         self.top.protocol("WM_DELETE_WINDOW", self._close)
@@ -1477,6 +1908,7 @@ class AccountManager:
             "platform",
             "qq",
             "switch",
+            "game_name",
             "password",
         )
         self.tree = ttk.Treeview(
@@ -1489,16 +1921,18 @@ class AccountManager:
             "platform": "平台",
             "qq": "WeGame QQ",
             "switch": "切换方式",
+            "game_name": "局内昵称",
             "password": "密码",
         }
         widths = {
-            "enabled": 50,
-            "label": 110,
-            "key": 90,
-            "platform": 60,
-            "qq": 110,
-            "switch": 180,
-            "password": 80,
+            "enabled": 45,
+            "label": 100,
+            "key": 80,
+            "platform": 55,
+            "qq": 105,
+            "switch": 150,
+            "game_name": 105,
+            "password": 70,
         }
         for column in columns:
             self.tree.heading(column, text=headings[column])
@@ -1522,6 +1956,7 @@ class AccountManager:
         self.key_var = tk.StringVar()
         self.qq_var = tk.StringVar()
         self.matches_var = tk.StringVar()
+        self.game_name_var = tk.StringVar()
         self.pwd_var = tk.StringVar()
         self.enabled_var = tk.BooleanVar(value=True)
         self.save_pwd_var = tk.BooleanVar(value=False)
@@ -1594,30 +2029,47 @@ class AccountManager:
             pady=3,
         )
 
-        ttk.Label(form, text="密码").grid(
+        ttk.Label(form, text="局内昵称").grid(
             row=3, column=0, sticky="w", pady=3
+        )
+        ttk.Entry(form, textvariable=self.game_name_var).grid(
+            row=3,
+            column=1,
+            columnspan=2,
+            sticky="ew",
+            padx=(4, 12),
+            pady=3,
+        )
+        ttk.Label(
+            form,
+            text="制式套装跑图用：游戏内左下角小队列表里的本人名字",
+            foreground="#666666",
+        ).grid(row=3, column=3, columnspan=3, sticky="w", pady=3)
+
+        ttk.Label(form, text="密码").grid(
+            row=4, column=0, sticky="w", pady=3
         )
         ttk.Entry(
             form, textvariable=self.pwd_var, show="*"
-        ).grid(row=3, column=1, sticky="ew", padx=(4, 12), pady=3)
+        ).grid(row=4, column=1, sticky="ew", padx=(4, 12), pady=3)
         ttk.Checkbutton(
             form, text="保存密码", variable=self.save_pwd_var
-        ).grid(row=3, column=2, sticky="w", pady=3)
+        ).grid(row=4, column=2, sticky="w", pady=3)
         ttk.Button(
             form, text="清除已保存密码", command=self._clear_password
-        ).grid(row=3, column=3, sticky="w", padx=(4, 12), pady=3)
+        ).grid(row=4, column=3, sticky="w", padx=(4, 12), pady=3)
         ttk.Label(form, textvariable=self.pwd_status_var).grid(
-            row=3, column=4, columnspan=2, sticky="w", pady=3
+            row=4, column=4, columnspan=2, sticky="w", pady=3
         )
         ttk.Label(form, textvariable=self.uid_status_var).grid(
-            row=4, column=0, columnspan=6, sticky="w", pady=3
+            row=5, column=0, columnspan=6, sticky="w", pady=3
         )
         ttk.Label(
             form,
             text="密码用 Windows DPAPI 加密保存在本机，"
             "不写入配置/日志/分享包；换电脑需重填。",
             foreground="#666666",
-        ).grid(row=5, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        ).grid(row=6, column=0, columnspan=6, sticky="w", pady=(4, 0))
         self.pwd_var.trace_add("write", self._on_password_edit)
 
         buttons = ttk.Frame(outer)
@@ -1701,6 +2153,7 @@ class AccountManager:
                     self._platform_display(platform),
                     str(item.get("wegame_account") or ""),
                     self._switch_display(str(item.get("switch") or "game")),
+                    str(item.get("game_name") or ""),
                     self._password_state(key),
                 ),
             )
@@ -1732,6 +2185,7 @@ class AccountManager:
             self.matches_var.set(", ".join(str(m) for m in matches))
         else:
             self.matches_var.set(str(matches))
+        self.game_name_var.set(str(item.get("game_name") or ""))
         self.enabled_var.set(bool(item.get("enabled", True)))
         self.pwd_var.set("")
         self.save_pwd_var.set(False)
@@ -1757,6 +2211,7 @@ class AccountManager:
         self.qq_var.set("")
         self.switch_var.set(self.SWITCH_CHOICES[1][0])
         self.matches_var.set("")
+        self.game_name_var.set("")
         self.enabled_var.set(True)
         self.pwd_var.set("")
         self.save_pwd_var.set(False)
@@ -1769,6 +2224,7 @@ class AccountManager:
         self.hint_var.set(
             "填写显示名、WeGame QQ（QQ/微信都可绑定同一平台号）；"
             "微信自动切换时匹配文本要填弹窗里的微信昵称；"
+            "局内昵称填游戏内左下角小队列表里的本人名字（制式套装跑图识别黄色+用）；"
             "需要保存密码时输入密码会自动勾选「保存密码」。"
         )
 
@@ -1793,6 +2249,7 @@ class AccountManager:
             self.qq_var.get(),
             self.switch_var.get(),
             self.matches_var.get(),
+            self.game_name_var.get(),
             bool(self.enabled_var.get()),
             self.pwd_var.get(),
             bool(self.save_pwd_var.get()),
@@ -1808,6 +2265,7 @@ class AccountManager:
             self.qq_var.get(),
             self.switch_var.get(),
             self.matches_var.get(),
+            self.game_name_var.get(),
             bool(self.enabled_var.get()),
             self.pwd_var.get(),
             bool(self.save_pwd_var.get()),
@@ -1928,6 +2386,7 @@ class AccountManager:
         data["wegame_account"] = qq
         data["switch"] = switch
         data["matches"] = matches
+        data["game_name"] = self.game_name_var.get().strip()
         data["enabled"] = bool(self.enabled_var.get())
         data.pop("match", None)
 
@@ -2092,7 +2551,10 @@ class AccountManager:
                     self.secret.delete_password(key)
                 except SecretStoreError:
                     pass
-        for section_name in ("exchange", "quartermaster"):
+        for section_name in (
+            "exchange", "quartermaster", "ticket_run", "warehouse_sort",
+            "arrange",
+        ):
             section = self.config.setdefault(section_name, {})
             mapping = section.get("accounts")
             if not isinstance(mapping, dict):

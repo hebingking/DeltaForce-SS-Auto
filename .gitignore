@@ -27,3 +27,11 @@ accounts_secret.json.tmp
 wegame_session.json
 
 weekly_history.json
+arrange_flow_state.json
+ticket_state.json
+ARRANGE_FLOW_HANDOFF.md
+run_flow_live.py
+_test_bag_detect.py
+_tmp_capture_pages.py
+_tmp_capture_pages.ps1
+*.miora

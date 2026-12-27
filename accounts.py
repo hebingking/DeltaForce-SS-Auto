@@ -54,6 +54,7 @@ def normalize_account_item(item: dict) -> dict:
     data["platform"] = platform
     data["wegame_account"] = wegame_account
     data["switch"] = switch
+    data["game_name"] = str(data.get("game_name") or "").strip()
     data.setdefault("enabled", True)
     data.setdefault("uid", "")
     return data
@@ -79,6 +80,7 @@ def get_accounts(config: dict) -> list[dict]:
                 "platform": item["platform"],
                 "wegame_account": item["wegame_account"],
                 "switch": item["switch"],
+                "game_name": item.get("game_name", ""),
             }
         )
     return result

@@ -224,6 +224,16 @@ def main() -> None:
     parser.add_argument("--read", action="store_true", help="只读取一次并输出 JSON")
     parser.add_argument("--run", action="store_true", help="执行一次完整启动流程")
     parser.add_argument("--craft", action="store_true", help="只对当前游戏执行领取/制作")
+    parser.add_argument(
+        "--ticket",
+        action="store_true",
+        help="测试：执行制式套装跑图（忽略空闲阈值，直到新兵券 0/10）",
+    )
+    parser.add_argument(
+        "--ticket-account",
+        default="",
+        help="配合 --ticket：只跑指定账号（key 或显示名，如 QQ / 微信）",
+    )
     parser.add_argument("--envcheck", action="store_true", help="环境检查")
     parser.add_argument("--image", help="离线识别指定截图")
     parser.add_argument("--debug", action="store_true", help="保存 OCR 标注截图")
@@ -290,6 +300,58 @@ def main() -> None:
             return
         results = Workshop(config, log, reader).run(game)
         emit(json.dumps(results, ensure_ascii=False, indent=2))
+        return
+
+    if args.ticket:
+        from accounts import get_accounts
+        import cancel as cancel_mod
+
+        cancel_mod.reset()
+        hotkey.start(cancel_mod.request)
+        reader = Reader(config, log)
+        launcher = Launcher(config, log, reader)
+        accounts = get_accounts(config) or [None]
+        wanted = (args.ticket_account or "").strip().lower()
+        if wanted:
+            accounts = [
+                account
+                for account in accounts
+                if account
+                and (
+                    str(account.get("key") or "").lower() == wanted
+                    or str(account.get("label") or "").lower() == wanted
+                )
+            ]
+            if not accounts:
+                hotkey.stop()
+                emit(f"未找到账号: {args.ticket_account}")
+                return
+        try:
+            for account in accounts:
+                label = account["label"] if account else "默认"
+                try:
+                    result = launcher.run_ticket(account)
+                    emit(
+                        json.dumps(
+                            {"account": label, "ticket": result},
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                except RunCancelled:
+                    log(f"[app] {label} 制式套装跑图已取消")
+                    emit(json.dumps({"account": label, "cancelled": True}, ensure_ascii=False))
+                except Exception as exc:
+                    log(f"[app] {label} 制式套装跑图失败: {exc}")
+                    emit(
+                        json.dumps(
+                            {"account": label, "error": str(exc)},
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+        finally:
+            hotkey.stop()
         return
 
     if args.run:

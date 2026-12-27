@@ -127,7 +127,24 @@ class Reader:
         hwnd = window.hwnd
         already_focused = winutil.is_foreground(hwnd)
         if not winutil.activate(hwnd):
-            raise ReaderError("游戏窗口无法切到前台")
+            # 只有**游戏窗口**会重建（实测点「行前备战」后 hwnd 329904→460736），
+            # 拿旧句柄 activate 必然一直失败 → 按进程名重新找一次新窗口再试。
+            # WeGame 主窗口/资源包管理窗口不会重建，activate 失败就是真失败，
+            # 不能拿 find_game() 去兜（游戏已退出时会误导排查）。
+            hint = str(self.config.get("game_process_hint", "")).lower()
+            fresh = None
+            if hint and hint in (window.exe_path or "").lower():
+                fresh = self.find_game()
+            if (
+                fresh is None
+                or fresh.hwnd == hwnd
+                or not winutil.activate(fresh.hwnd)
+            ):
+                raise ReaderError(
+                    f"窗口无法切到前台（{window.process_name} hwnd={hwnd}）"
+                )
+            window, hwnd = fresh, fresh.hwnd
+            already_focused = False
         if not already_focused:
             time.sleep(0.15)
         image = winutil.capture_client(hwnd)

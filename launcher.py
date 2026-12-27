@@ -4,7 +4,7 @@ import ctypes
 import json
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cancel
@@ -16,11 +16,18 @@ from accounts import (
     get_accounts,
     parse_uid,
 )
+from arrange import ArrangeRunner
+from arrange_flow import ArrangeFlowRunner
 from cancel import RunCancelled
 from exchange import ExchangeRunner
 from ocr_backend import normalize
 from quartermaster import QuartermasterRunner
 from reader import BASE_DIR, LOGIN_KEYWORDS, Reader, find_line, match_score
+from ticket_run import (
+    TicketRunRunner,
+    anchor_warehouse_sort_button,
+    is_16_10,
+)
 from weekly import WeeklyClaimRunner
 from workshop import Workshop
 
@@ -47,9 +54,12 @@ class Launcher:
         )
         self.quartermaster = QuartermasterRunner(config, logger, self.reader)
         self.weekly_claim = WeeklyClaimRunner(config, logger, self.reader)
+        self.ticket_run = TicketRunRunner(config, logger, self.reader)
+        self.arrange = ArrangeRunner(config, logger, self.reader)
         self.secrets = SecretStore()
         self._teqin_snapshot = None
         self.session_path = BASE_DIR / "wegame_session.json"
+        self.arrange_state_path = BASE_DIR / "arrange_flow_state.json"
 
     def run(self, account: dict | None = None, on_read=None) -> dict:
         label = account["label"] if account else "默认"
@@ -63,9 +73,11 @@ class Launcher:
         # 交易行子弹和军需处兑换已拆到独立的兑换阶段。
         if self.config.get("craft", {}).get("enabled", True):
             try:
-                self.workshop.run(
+                craft_results = self.workshop.run(
                     game, wait_seconds=self._inline_wait_seconds()
                 )
+                self.note_armor_station_crafted(account, craft_results)
+                self._maybe_sort_warehouse(game, craft_results, account)
             except RunCancelled:
                 raise
             except Exception as exc:
@@ -86,6 +98,9 @@ class Launcher:
                 on_read(result)
             except Exception as exc:
                 self.log(f"[launcher] 更新排程失败: {exc}")
+        ticket_result = self._maybe_ticket_run(game, account, result)
+        if ticket_result is not None:
+            result["ticket"] = ticket_result
         if self.config.get("exit_game_after_read", True):
             self._quit_game(game)
         return result
@@ -107,6 +122,8 @@ class Launcher:
                 craft_results = self.workshop.run(
                     game, wait_seconds=self._inline_wait_seconds()
                 )
+                self.note_armor_station_crafted(account, craft_results)
+                self._maybe_sort_warehouse(game, craft_results, account)
             except RunCancelled:
                 raise
             except Exception as exc:
@@ -176,6 +193,9 @@ class Launcher:
                 on_read(result)
             except Exception as exc:
                 self.log(f"[launcher] 更新排程失败: {exc}")
+        ticket_result = self._maybe_ticket_run(game, account, result)
+        if ticket_result is not None:
+            result["ticket"] = ticket_result
         if self.config.get("exit_game_after_read", True):
             self._quit_game(game)
         return result
@@ -262,6 +282,8 @@ class Launcher:
                     self.log(
                         f"[launcher] 制造领取结果: {craft_results}"
                     )
+                    self.note_armor_station_crafted(account, craft_results)
+                    self._maybe_sort_warehouse(game, craft_results, account)
                 except RunCancelled:
                     raise
                 except Exception as exc:
@@ -355,8 +377,9 @@ class Launcher:
         # 兑换前补制造：有闲置工位就领取/制作，全部生产中会快速跳过
         if supplement_craft and self.config.get("craft", {}).get("enabled", True):
             try:
-                self.workshop.run(game)
+                craft_results = self.workshop.run(game)
                 results["craft"] = "ok"
+                self._maybe_sort_warehouse(game, craft_results, account)
             except RunCancelled:
                 raise
             except Exception as exc:
@@ -472,6 +495,624 @@ class Launcher:
             winutil.press_key("escape")
             time.sleep(1.0)
         return False
+
+    # ---------- 制式套装空闲跑图 ----------
+    def ticket_stage_enabled(self, account: dict | None) -> bool:
+        return self.ticket_run.account_enabled(account)
+
+    def ticket_should_run(self, account: dict | None, result: dict) -> bool:
+        """距离最近工位完工时间超过阈值（小时）时，视为空闲窗口，执行跑图。"""
+        if not self.ticket_run.account_enabled(account):
+            return False
+        threshold = self.ticket_run.min_free_hours()
+        if threshold <= 0:
+            return False
+        timers = (result or {}).get("timers") or {}
+        now = datetime.now()
+        try:
+            captured = datetime.fromisoformat(str(result.get("captured_at")))
+        except Exception:
+            captured = now
+        remaining: list[float] = []
+        for data in timers.values():
+            if not isinstance(data, dict):
+                continue
+            seconds = data.get("seconds")
+            if seconds is None:
+                continue
+            try:
+                seconds = float(seconds)
+            except (TypeError, ValueError):
+                continue
+            finish = captured + timedelta(seconds=seconds)
+            remaining.append((finish - now).total_seconds())
+        if not remaining:
+            self.log(
+                "[ticket] 四个工位均无倒计时（空闲），满足制式套装跑图条件"
+            )
+            return True
+        left = min(remaining)
+        self.log(
+            f"[ticket] 距下次完工 {left / 3600:.2f} 小时"
+            f"（阈值 {threshold:g} 小时）"
+        )
+        return left > threshold * 3600
+
+    def _maybe_ticket_run(
+        self, game, account: dict | None, result: dict
+    ) -> dict | None:
+        """制造/倒计时读取结束后：空闲窗口足够时留在游戏内跑制式套装。"""
+        try:
+            if not self.ticket_should_run(account, result):
+                return None
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"[ticket] 判定是否执行跑图失败: {exc}")
+            return None
+        try:
+            # 本地记录预计未恢复到 ≥N 张（默认5）时直接跳过，不上号进制式套装页
+            if not self.ticket_run.recovery_ready():
+                return None
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"[ticket] 读取券恢复预计时间失败: {exc}")
+        self.log("[ticket] 空闲窗口充足且已启用，开始制式套装跑图")
+        try:
+            if not self._ensure_lobby(game, timeout=25):
+                self.log("[ticket] 未能回到大厅，跳过制式套装跑图")
+                return None
+            return self.ticket_run.run(game, account)
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"[ticket] 制式套装跑图异常: {exc}")
+            return {"error": str(exc)}
+
+    # ---------- 防具台制造后整理仓库 ----------
+    def sort_warehouse_enabled(self, account: dict | None = None) -> bool:
+        section = self.config.get("warehouse_sort") or {}
+        if not section.get("enabled", False):
+            return False
+        if account is not None and isinstance(section.get("accounts"), dict):
+            key = str(account.get("key") or "")
+            return bool(section["accounts"].get(key, True))
+        return True
+
+    @staticmethod
+    def _armor_station_crafted(craft_results) -> bool:
+        for item in craft_results or []:
+            if not isinstance(item, dict):
+                continue
+            if (
+                str(item.get("station") or "") == "防具台"
+                and item.get("crafted")
+            ):
+                return True
+        return False
+
+    def _maybe_sort_warehouse(self, game, craft_results, account: dict | None = None) -> None:
+        """勾选开关且本轮防具台确实制造了物品时：仓库 → 整理仓库 → 整理。"""
+        if not self.sort_warehouse_enabled():
+            return
+        if not self._armor_station_crafted(craft_results):
+            self.log("[warehouse] 防具台本轮未制造物品，跳过整理仓库")
+            return
+        if account is not None and not self.sort_warehouse_enabled(account):
+            label = account.get("label") or account.get("key") or "该账号"
+            self.log(f"[warehouse] 账号「{label}」未勾选整理仓库，跳过")
+            return
+        self.log("[warehouse] 防具台本轮制造了物品，进入仓库整理")
+        try:
+            self._sort_warehouse(game)
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"[warehouse] 整理仓库失败: {exc}")
+            self._dump_warehouse_fail(game, "fail")
+            return
+        try:
+            self._ensure_teqin_page(game, "整理仓库后")
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(f"[warehouse] 整理仓库后回特勤处失败: {exc}")
+
+    @staticmethod
+    def _is_warehouse_view(text: str) -> bool:
+        if "全选" in text and ("已选" in text or "退出整理" in text):
+            return False
+        return "安全箱" in text and (
+            "全身价值" in text or "全部移出" in text or "门禁卡包" in text
+        )
+
+    @staticmethod
+    def _is_sort_mode(text: str) -> bool:
+        return ("全选" in text and "整理" in text) or (
+            "已选" in text and "箱子" in text
+        )
+
+    def _sort_warehouse(self, game) -> None:
+        # 1) 从当前页（特勤处等）点击顶部「仓库」进入仓库
+        deadline = time.time() + 12
+        snapshot = None
+        last_click = 0.0
+        while time.time() < deadline:
+            cancel.check()
+            snap = self._ocr_snapshot(game)
+            if snap is not None:
+                image, lines = snap
+                text = self._text(lines)
+                if self._is_warehouse_view(text) or self._is_sort_mode(text):
+                    snapshot = snap
+                    break
+                now = time.time()
+                if now - last_click >= 1.4:
+                    tab = find_line(
+                        lines,
+                        "仓库",
+                        min_score=0.58,
+                        y_max=image.size[1] * 0.12,
+                        x_min=image.size[0] * 0.08,
+                        x_max=image.size[0] * 0.30,
+                    )
+                    if tab is not None:
+                        self.log(
+                            f"[warehouse] 点击顶部「仓库」"
+                            f"@({tab.cx:.0f},{tab.cy:.0f})"
+                        )
+                        winutil.click_client(game.hwnd, tab.cx, tab.cy)
+                        last_click = now
+            time.sleep(0.7)
+        if snapshot is None:
+            raise LaunchError("未能进入仓库页")
+        image, lines = snapshot
+        if self._is_sort_mode(self._text(lines)):
+            self.log("[warehouse] 已在整理模式")
+        else:
+            W, H = image.size
+            px, py = W * 0.628, H * 0.858
+            if not is_16_10(image.size):
+                anchored = anchor_warehouse_sort_button(lines, image.size)
+                if anchored is not None:
+                    px, py = anchored
+                    self.log(
+                        f"[warehouse] 非16:10比例，按「安全箱」锚点定位"
+                        f"整理仓库按钮 @({px:.0f},{py:.0f})"
+                    )
+                else:
+                    self.log(
+                        "[warehouse] 非16:10比例但未识别到「安全箱」锚点，"
+                        "使用默认比例坐标"
+                    )
+            self.log(
+                f"[warehouse] 点击仓库面板「整理仓库」按钮 @({px:.0f},{py:.0f})"
+            )
+            winutil.click_client(game.hwnd, px, py)
+            time.sleep(0.8)
+            # 2) 等待进入整理模式（顶部「整理」+ 箱子列表「全选/已选」）
+            deadline = time.time() + 10
+            snapshot = None
+            while time.time() < deadline:
+                cancel.check()
+                snap = self._ocr_snapshot(game)
+                if snap is not None and self._is_sort_mode(self._text(snap[1])):
+                    snapshot = snap
+                    break
+                time.sleep(0.7)
+            if snapshot is None:
+                raise LaunchError("点击整理仓库后未进入整理模式")
+            self.log("[warehouse] 已进入整理模式")
+        # 3) 点击右下角「整理」执行整理
+        image, lines = snapshot
+        clicked = 0.0
+        deadline = time.time() + 4
+        while time.time() < deadline and not clicked:
+            cancel.check()
+            snap = self._ocr_snapshot(game)
+            if snap is not None:
+                image, lines = snap
+                W, H = image.size
+                btn = find_line(
+                    lines,
+                    "整理",
+                    min_score=0.55,
+                    y_min=H * 0.85,
+                    x_min=W * 0.70,
+                )
+                if btn is not None:
+                    self.log(
+                        f"[warehouse] 点击右下角「整理」"
+                        f"@({btn.cx:.0f},{btn.cy:.0f})"
+                    )
+                    winutil.click_client(game.hwnd, btn.cx, btn.cy)
+                    clicked = time.time()
+                    break
+            time.sleep(0.6)
+        if not clicked:
+            W, H = image.size
+            self.log("[warehouse] 未识别到「整理」按钮，按固定位置兜底点击")
+            winutil.click_client(game.hwnd, W * 0.909, H * 0.899)
+            clicked = time.time()
+        # 4) 等待退出整理模式
+        deadline = time.time() + 15
+        retried = 0
+        while time.time() < deadline:
+            cancel.check()
+            snap = self._ocr_snapshot(game)
+            if snap is None:
+                time.sleep(0.6)
+                continue
+            image, lines = snap
+            text = self._text(lines)
+            if not self._is_sort_mode(text):
+                self.log("[warehouse] 仓库整理完成")
+                return
+            if time.time() - clicked > 4 and retried < 2:
+                W, H = image.size
+                btn = find_line(
+                    lines,
+                    "整理",
+                    min_score=0.55,
+                    y_min=H * 0.85,
+                    x_min=W * 0.70,
+                )
+                if btn is not None:
+                    self.log("[warehouse] 仍在整理模式，再点一次「整理」")
+                    winutil.click_client(game.hwnd, btn.cx, btn.cy)
+                    clicked = time.time()
+                    retried += 1
+            time.sleep(0.7)
+        raise LaunchError("点击整理后仍停留在整理模式")
+
+    def _dump_warehouse_fail(self, game, label: str) -> None:
+        try:
+            out_dir = BASE_DIR / "logs" / "debug" / "warehouse"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+            image = winutil.capture_client(game.hwnd)
+            image.save(out_dir / f"warehouse_{label}_{stamp}.png")
+            lines = []
+            try:
+                _im, lines = self.reader.ocr(game)
+            except Exception:
+                pass
+            (out_dir / f"warehouse_{label}_{stamp}.txt").write_text(
+                "\n".join(
+                    f"{normalize(l.text)!r}\tcx={l.cx:.1f}\tcy={l.cy:.1f}\t"
+                    f"score={l.score:.2f}"
+                    for l in sorted(lines, key=lambda l: (l.cy, l.cx))
+                ),
+                encoding="utf-8",
+            )
+            self.log(
+                f"[warehouse] 现场已保存: "
+                f"{out_dir / f'warehouse_{label}_{stamp}.png'}"
+            )
+        except Exception as exc:
+            self.log(f"[warehouse] 保存现场失败: {exc}")
+
+    def run_ticket(
+        self, account: dict | None = None, quit_after: bool = True
+    ) -> dict:
+        """测试入口：忽略空闲阈值，直接上号跑制式套装直到新兵券 0/10。
+
+        quit_after=False（测试只勾选 1 个跑图账号）：结束/失败后保留游戏窗口不退出；
+        勾选多个账号或自动流程仍照旧退出游戏。
+        """
+        label = account["label"] if account else "默认"
+        self.log(
+            "=" * 24
+            + f" 制式套装跑图 {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        game = self._prepare_game(account, stop_at_lobby=True)
+        try:
+            if not self._ensure_lobby(game, timeout=25):
+                raise LaunchError("未能回到大厅，无法执行制式套装跑图")
+            return self.ticket_run.run(game, account, manual=True)
+        finally:
+            if quit_after:
+                try:
+                    self._quit_game(game, "制式套装跑图结束")
+                except RunCancelled:
+                    pass
+                except Exception as exc:
+                    self.log(f"[launcher] 跑图后退出游戏失败: {exc}")
+            else:
+                self.log(
+                    "[launcher] 测试只勾选 1 个跑图账号，保留游戏窗口不退出"
+                )
+
+    def run_arrange(self, account: dict | None = None) -> dict:
+        """整备（测试）入口：上号进仓库，装备胸挂/背包并摆放物资（失败保存现场截图）。"""
+        label = account["label"] if account else "默认"
+        self.log(
+            "=" * 24
+            + f" 整备（测试） {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        game = self._prepare_game(account, stop_at_lobby=True)
+        if not self._ensure_lobby(game, timeout=25):
+            raise LaunchError("未能回到大厅，无法执行整备测试")
+        # 进仓库前：先到邮箱领「物资异常丢失补偿」里的胸挂/背包（没识别到也不影响后续）
+        flow = ArrangeFlowRunner(self.config, self.log, self.reader)
+        claimed = flow.claim_mail_gear(game)
+        self.log(f"[launcher] 邮箱领取结果: {claimed or '无'}")
+        game = getattr(flow, "game", None) or game
+        # 测试阶段：整备结束后保留游戏窗口，方便人工检查结果（不退游戏）
+        self.log("[launcher] 整备（测试）结束，保留游戏窗口不退出")
+        return self.arrange.run(game, account, manual=True)
+
+    # ---------- 自动整备全流程（防具台制作达标 + 空闲窗口） ----------
+    def _arrange_flow_section(self) -> dict:
+        return self.config.get("arrange_flow") or {}
+
+    def arrange_flow_auto_enabled(self) -> bool:
+        return bool(self._arrange_flow_section().get("auto_enabled", False))
+
+    def arrange_flow_account_enabled(self, account: dict | None) -> bool:
+        """自动整备全流程：总开关 + 「整备账号」勾选（复用 arrange.accounts）"""
+        if not self.arrange_flow_auto_enabled():
+            return False
+        key = str((account or {}).get("key") or "")
+        accounts = (self.config.get("arrange") or {}).get("accounts") or {}
+        return bool(accounts.get(key, True))
+
+    def arrange_flow_craft_target(self) -> int:
+        try:
+            value = int(
+                self._arrange_flow_section().get("craft_success_target", 4) or 4
+            )
+        except (TypeError, ValueError):
+            value = 4
+        return max(1, value)
+
+    def arrange_flow_min_free_hours(self) -> float:
+        try:
+            value = float(
+                self._arrange_flow_section().get("min_free_hours", 1.0)
+            )
+        except (TypeError, ValueError):
+            value = 1.0
+        return max(0.0, value)
+
+    def load_arrange_state(self) -> dict:
+        try:
+            data = json.loads(
+                self.arrange_state_path.read_text(encoding="utf-8")
+            )
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def save_arrange_state(self, state: dict) -> None:
+        try:
+            temp = self.arrange_state_path.with_suffix(".json.tmp")
+            temp.write_text(
+                json.dumps(state, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            temp.replace(self.arrange_state_path)
+        except Exception as exc:
+            self.log(f"[flow] 保存自动整备状态失败: {exc}")
+
+    def arrange_craft_count(self, account: dict | None) -> int:
+        key = str((account or {}).get("key") or "")
+        counts = self.load_arrange_state().get("craft_counts") or {}
+        try:
+            return int(counts.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def note_armor_station_crafted(
+        self, account: dict | None, craft_results
+    ) -> int:
+        """防具台本轮制作成功 → 该账号累计次数 +1（持久化到 arrange_flow_state.json）。
+
+        只有「防具台制作达标后自动整备全流程」总开关开启时才计数（用户要求）。
+        """
+        key = str((account or {}).get("key") or "")
+        if not key or not self.arrange_flow_auto_enabled():
+            return self.arrange_craft_count(account)
+        gained = sum(
+            1
+            for item in (craft_results or [])
+            if isinstance(item, dict)
+            and str(item.get("station") or "") == "防具台"
+            and item.get("crafted")
+        )
+        if not gained:
+            return self.arrange_craft_count(account)
+        state = self.load_arrange_state()
+        counts = dict(state.get("craft_counts") or {})
+        try:
+            current = int(counts.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            current = 0
+        current += gained
+        counts[key] = current
+        state["craft_counts"] = counts
+        self.save_arrange_state(state)
+        label = (account or {}).get("label") or key
+        self.log(
+            f"[flow] 防具台制作成功 {gained} 次，{label} 累计 "
+            f"{current}/{self.arrange_flow_craft_target()} 次"
+        )
+        return current
+
+    def reset_arrange_craft_count(self, account: dict | None) -> None:
+        key = str((account or {}).get("key") or "")
+        if not key:
+            return
+        state = self.load_arrange_state()
+        counts = dict(state.get("craft_counts") or {})
+        if not counts.get(key):
+            return
+        counts[key] = 0
+        state["craft_counts"] = counts
+        self.save_arrange_state(state)
+        label = (account or {}).get("label") or key
+        self.log(f"[flow] 整备全流程成功，{label} 防具台制作计数已清零")
+
+    def arrange_flow_should_run(
+        self, account: dict | None, result: dict | None
+    ) -> bool:
+        """防具台累计制作成功达到目标次数，且「当前时间 → 最近一次制造完工」超过
+        min_free_hours 时返回 True。四个工位都没有倒计时（全空闲）时不处理（用户要求）。
+        """
+        if not self.arrange_flow_account_enabled(account):
+            return False
+        if not str(self._arrange_flow_section().get("pak_dir") or "").strip():
+            self.log("[flow] 未填写整备 pak 目录（arrange_flow.pak_dir），跳过自动整备")
+            return False
+        target = self.arrange_flow_craft_target()
+        count = self.arrange_craft_count(account)
+        if count < target:
+            return False
+        timers = (result or {}).get("timers") or {}
+        now = datetime.now()
+        try:
+            captured = datetime.fromisoformat(
+                str((result or {}).get("captured_at"))
+            )
+        except Exception:
+            captured = now
+        remaining: list[float] = []
+        for data in timers.values():
+            if not isinstance(data, dict):
+                continue
+            seconds = data.get("seconds")
+            if seconds is None:
+                continue
+            try:
+                seconds = float(seconds)
+            except (TypeError, ValueError):
+                continue
+            remaining.append(
+                (captured + timedelta(seconds=seconds) - now).total_seconds()
+            )
+        label = (account or {}).get("label") or (account or {}).get("key") or "该账号"
+        if not remaining:
+            self.log(
+                f"[flow] {label} 防具台累计 {count}/{target}，"
+                "但四个工位均无倒计时（全空闲），不自动整备"
+            )
+            return False
+        left = min(remaining)
+        threshold = self.arrange_flow_min_free_hours()
+        self.log(
+            f"[flow] {label} 防具台累计制作 {count}/{target}，"
+            f"距最近一次制造完工 {left / 3600:.2f} 小时"
+            f"（阈值 {threshold:g} 小时）"
+        )
+        return left > threshold * 3600
+
+    def run_arrange_flow(
+        self, account: dict | None = None, auto: bool = False
+    ) -> dict:
+        """整备全流程：确认配装 → 选干员页 Alt+F4 → WeGame 删资源包重启 → 仓库整备 → 重连收尾。
+
+        auto=False（测试按钮）：失败保留游戏窗口，方便看现场；
+        auto=True（防具台达标后自动触发）：出现内部重试纠正不了的意外错误时
+        Alt+F4 退出游戏并中断，避免卡在游戏页面影响后续排程。
+        成功后清零该账号防具台制作成功计数。
+        """
+        try:
+            result = self._run_arrange_flow_steps(account, auto=auto)
+        except RunCancelled:
+            raise
+        except Exception:
+            if auto:
+                self._abort_arrange_flow_game()
+            raise
+        self.reset_arrange_craft_count(account)
+        return result
+
+    def _abort_arrange_flow_game(self) -> None:
+        """自动整备全流程失败：Alt+F4 退出游戏（游戏没运行则跳过），并尽量把移出的 pak 移回"""
+        try:
+            game = self._find_game()
+        except Exception:
+            game = None
+        if game is None:
+            self.log("[launcher] 自动整备全流程失败，游戏未运行，无需 Alt+F4")
+        else:
+            self.log("[launcher] 自动整备全流程失败，Alt+F4 退出游戏中断流程")
+            try:
+                self._quit_game(game, "自动整备全流程失败")
+            except RunCancelled:
+                pass
+            except Exception as exc:
+                self.log(f"[launcher] 失败后 Alt+F4 退出游戏失败: {exc}")
+        # 中断时两个 pak 可能还在 Paks\新建文件夹（没走到移回那步）→ 尽量恢复，避免下次启动重下 11GB
+        try:
+            flow = ArrangeFlowRunner(self.config, self.log, self.reader)
+            moved = flow.move_paks_back()
+            if moved:
+                self.log(f"[launcher] 已恢复移出的 pak: {moved}")
+        except Exception as exc:
+            self.log(f"[launcher] 失败后恢复 pak 跳过: {exc}")
+
+    def _run_arrange_flow_steps(
+        self, account: dict | None = None, auto: bool = False
+    ) -> dict:
+        label = account["label"] if account else "默认"
+        self.log(
+            "=" * 24
+            + f" 整备全流程（{'自动' if auto else '测试'}） {datetime.now():%H:%M:%S}（{label}） "
+            + "=" * 24
+        )
+        flow = ArrangeFlowRunner(self.config, self.log, self.reader)
+        game = self._prepare_game(account, stop_at_lobby=True)
+        if not self._ensure_lobby(game, timeout=25):
+            raise LaunchError("未能回到大厅，无法执行整备全流程")
+        if not flow.confirm_to_operator_page(game, timeout=90):
+            raise LaunchError("确认配装后未到「请选择干员」页")
+        # 切页过程中游戏可能重建窗口，后续一律用 flow 里刷新的最新句柄
+        game = getattr(flow, "game", None) or game
+        flow.alt_f4_and_wait_exit(game)
+
+        wegame = self._find_main_window()
+        if wegame is None:
+            raise LaunchError("没找到 WeGame 主窗口")
+        flow.wait_wegame_launch_button(wegame, timeout=150)
+        # 用户要求：**必须等「游戏资源包管理」窗口出现后再移 pak**，
+        # 否则先移走文件会让 WeGame 资源包管理界面检测不到包，删除登记会失败。
+        pkg = flow.open_pkg_manager(wegame)
+        flow.move_paks_out()
+        flow.delete_map_package(pkg)
+        launch = flow.wait_cleanup_done(wegame, timeout=900)
+        self.log(f"[launcher] 点击 WeGame「启动」@({launch.cx:.0f},{launch.cy:.0f})")
+        winutil.click_client(wegame.hwnd, launch.cx, launch.cy)
+        game = self._wait_game_window()
+        flow.confirm_undownloaded_popups(game, timeout=300)
+        flow.tab_to_lobby(game)
+        # 进仓库前：主页右上角邮箱 → 前 3 封邮件识别胸挂/背包 → 部分领取 → 领取 → 空格 → Esc 回主页
+        claimed = flow.claim_mail_gear(game)
+        self.log(f"[launcher] 邮箱领取结果: {claimed or '无'}")
+        game = getattr(flow, "game", None) or game
+        flow.move_paks_back()
+        if not flow.goto_prepare_and_download(game, timeout=180):
+            raise LaunchError("未能进入长弓溪谷下载")
+        if not flow.enter_warehouse(game, timeout=60):
+            raise LaunchError("未能进入仓库页")
+        # 进仓库整备前再刷一次窗口句柄（行前备战/下载同样可能触发窗口重建）
+        game = getattr(flow, "game", None) or game
+        result = self.arrange.run(game, account, manual=True)
+        flow.wait_download_done(game)
+        if not flow.esc_to_battlefield_and_reconnect(game, timeout=120):
+            raise LaunchError("未能重连入局")
+        outcome = flow.wait_normal_then_down(game, account)
+        if outcome == "result":
+            # 等待救援期间角色死亡直接进入「撤离失败」结算页：算成功，直接 Alt+F4 退出
+            game = getattr(flow, "game", None) or game
+            flow.alt_f4_and_wait_exit(game)
+            self.log("[launcher] 出现「撤离失败」结算页 → 已 Alt+F4 退出，整备全流程结束")
+            return result
+        self.log("[launcher] 整备全流程结束，保留游戏窗口")
+        return result
 
     def _expected_uid(self, account: dict | None) -> str:
         if not account:

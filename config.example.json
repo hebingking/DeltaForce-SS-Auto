@@ -102,6 +102,7 @@
         "matches": [
           "QQ"
         ],
+        "game_name": "",
         "uid": "",
         "enabled": true
       },
@@ -114,10 +115,25 @@
         "matches": [
           "微信"
         ],
+        "game_name": "",
         "uid": "",
         "enabled": true
       }
     ]
+  },
+  "ticket_run": {
+    "enabled": false,
+    "min_free_hours": 3.5,
+    "max_rounds": 0,
+    "down_wait_seconds": 60,
+    "warehouse_timeout": 60,
+    "weapon_name": "",
+    "accounts": {
+      "QQ": true,
+      "WX": true
+    },
+    "recover_hours": 4,
+    "min_vouchers_to_run": 5
   },
   "weekly_claim": {
     "enabled": true,
@@ -145,5 +161,81 @@
     ],
     "max_material_total": null,
     "restock_buffer_minutes": 5
+  },
+  "warehouse_sort": {
+    "enabled": false,
+    "accounts": {
+      "QQ": true,
+      "WX": true
+    }
+  },
+  "arrange": {
+    "match_threshold": 0.7,
+    "scroll_notches": 4,
+    "max_scroll_steps": 16,
+    "items": [
+      {
+        "key": "chest_rig",
+        "name": "胸挂",
+        "patterns": [
+          "chest_rig*.png"
+        ],
+        "action": "equip",
+        "verify": "胸挂"
+      },
+      {
+        "key": "backpack",
+        "name": "背包",
+        "patterns": [
+          "backpack*.png"
+        ],
+        "action": "equip",
+        "verify": "背包"
+      },
+      {
+        "key": "armor",
+        "name": "甲",
+        "patterns": [
+          "armor_*.png"
+        ],
+        "action": "armor",
+        "equip_count": 1,
+        "store_count": 3,
+        "container": "背包"
+      },
+      {
+        "key": "ammo_46",
+        "name": "4.6子弹",
+        "patterns": [
+          "ammo_46*.png"
+        ],
+        "action": "double_click",
+        "count": 10,
+        "container": "胸挂"
+      },
+      {
+        "key": "reddot",
+        "name": "全景红点",
+        "patterns": [
+          "reddot*.png"
+        ],
+        "action": "double_click",
+        "count": 6,
+        "container": "背包"
+      }
+    ],
+    "accounts": {
+      "QQ": true,
+      "WX": true
+    },
+    "panel_scroll_notches": 4,
+    "scroll_settle_seconds": 1.1,
+    "scroll_notch_interval_seconds": 0.12
+  },
+  "arrange_flow": {
+    "auto_enabled": false,
+    "craft_success_target": 4,
+    "min_free_hours": 1,
+    "pak_dir": ""
   }
 }

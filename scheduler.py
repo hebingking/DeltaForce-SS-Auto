@@ -47,6 +47,7 @@ class ScheduleManager:
         self._shutdown_timer: threading.Timer | None = None
         self._shutdown_pending = False
         self._shutdown_os_active = False
+        self._clear_overdue_on_cancel = False
 
     def start(self) -> None:
         self.scheduler.start()
@@ -69,6 +70,8 @@ class ScheduleManager:
                 self.log("[sched] 当前没有运行中的流程，取消请求忽略")
             return False
         cancel.request()
+        # 用户按 F12 / 点取消：流程停下后清掉当前时刻前的待补跑排程
+        self._clear_overdue_on_cancel = True
         self.log("[sched] 已请求取消当前流程")
         return True
 
@@ -196,6 +199,26 @@ class ScheduleManager:
                     reason, account_keys
                 )
                 return
+            if phase == "ticket":
+                completed_any = self._run_ticket_phase(
+                    reason, account_keys
+                )
+                return
+            if phase == "arrange":
+                completed_any = self._run_arrange_phase(
+                    reason, account_keys
+                )
+                return
+            if phase == "arrange_flow":
+                completed_any = self._run_arrange_flow_phase(
+                    reason, account_keys
+                )
+                return
+            if phase == "arrange_flow_auto":
+                completed_any = self._run_arrange_flow_phase(
+                    reason, account_keys, auto=True
+                )
+                return
             if phase == "exchange":
                 completed_any = self._run_exchange_only_phase(
                     reason, account_keys
@@ -247,6 +270,7 @@ class ScheduleManager:
                         )
                     completed_any = True
                     results[account["key"]] = result
+                    self._maybe_queue_arrange_flow(account, result)
                     if full_run:
                         full_done.add(account["key"])
                         self._handle_qm_restock(
@@ -313,10 +337,16 @@ class ScheduleManager:
             cancelled = True
             self.log("[sched] 用户取消，已停止本次流程")
             self.notify("流程已取消", "用户取消当前流程")
+            if self._clear_overdue_on_cancel:
+                try:
+                    self._clear_overdue_points("F12/手动取消")
+                except Exception as exc:
+                    self.log(f"[sched] 清除待补跑排程失败: {exc}")
         except Exception as exc:
             self.log(f"[sched] 流程失败: {exc}")
             self.notify("自动流程失败", str(exc), error=True)
         finally:
+            self._clear_overdue_on_cancel = False
             if cancelled:
                 with self._lock:
                     self._pending.clear()
@@ -476,6 +506,138 @@ class ScheduleManager:
             )
         return bool(done_labels)
 
+    def _run_ticket_phase(self, reason: str, account_keys) -> bool:
+        self.log(f"[sched] 执行制式套装跑图测试（{reason}）")
+        if winutil.is_desktop_locked():
+            self.log("[sched] 当前为锁屏/安全桌面，跳过制式套装跑图")
+            self.notify("制式套装跑图未执行", "当前锁屏，未执行", error=True)
+            return False
+        accounts = self._selected_accounts(account_keys)
+        if not accounts:
+            self.log("[sched] 制式套装跑图没有可执行账号")
+            self.notify("制式套装跑图未执行", "没有可执行账号", error=True)
+            return False
+        self.log(
+            "[sched] 本次跑图账号: "
+            + "、".join(a["label"] for a in accounts)
+        )
+        for account in accounts:
+            if not str(account.get("game_name") or "").strip():
+                self.log(
+                    f"[sched] 提示：{account['label']} 未配置局内昵称，"
+                    f"倒地识别将只用「等待救援」兜底"
+                )
+        done_labels: list[str] = []
+        # 测试只勾选 1 个账号：结束/失败后保留游戏窗口不退出（多账号仍照旧退出便于切号）
+        quit_after = len(accounts) > 1
+        for account in accounts:
+            cancel.check()
+            try:
+                result = self.launcher.run_ticket(account, quit_after=quit_after)
+                done_labels.append(account["label"])
+                self.log(f"[sched] {account['label']} 跑图结果: {result}")
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(
+                    f"[sched] {account['label']} 制式套装跑图失败: {exc}"
+                )
+                self.notify(
+                    f"{account['label']} 制式套装跑图失败",
+                    str(exc),
+                    error=True,
+                )
+        if done_labels:
+            self.notify("制式套装跑图完成", "、".join(done_labels))
+        else:
+            self.notify(
+                "制式套装跑图未执行", "全部账号失败或未执行", error=True
+            )
+        return bool(done_labels)
+
+    def _run_arrange_phase(self, reason: str, account_keys) -> bool:
+        self.log(f"[sched] 执行整备（测试）（{reason}）")
+        if winutil.is_desktop_locked():
+            self.log("[sched] 当前为锁屏/安全桌面，跳过整备测试")
+            self.notify("整备测试未执行", "当前锁屏，未执行", error=True)
+            return False
+        accounts = self._selected_accounts(account_keys)
+        if not accounts:
+            self.log("[sched] 整备测试没有可执行账号")
+            self.notify("整备测试未执行", "没有可执行账号", error=True)
+            return False
+        done_labels: list[str] = []
+        for account in accounts:
+            cancel.check()
+            try:
+                result = self.launcher.run_arrange(account)
+                done_labels.append(account["label"])
+                self.log(f"[sched] {account['label']} 整备结果: {result}")
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[sched] {account['label']} 整备失败: {exc}")
+                self.notify(
+                    f"{account['label']} 整备失败", str(exc), error=True
+                )
+        if done_labels:
+            self.notify("整备测试完成", "、".join(done_labels))
+        else:
+            self.notify("整备测试未执行", "全部账号失败或未执行", error=True)
+        return bool(done_labels)
+
+    def _maybe_queue_arrange_flow(self, account: dict, result: dict | None) -> None:
+        """防具台制作成功累计达标 + 距最近一次制造完工 > 阈值 → 排队执行自动整备全流程。"""
+        if not result:
+            return
+        try:
+            if not self.launcher.arrange_flow_should_run(account, result):
+                return
+        except Exception as exc:
+            self.log(f"[sched] 判定自动整备全流程失败: {exc}")
+            return
+        label = account.get("label") or account.get("key")
+        self.log(f"[sched] {label} 满足自动整备全流程条件，排队执行")
+        self.trigger_now(
+            "自动整备全流程",
+            mode="per_account",
+            account_keys=[account["key"]],
+            phase="arrange_flow_auto",
+        )
+
+    def _run_arrange_flow_phase(
+        self, reason: str, account_keys, auto: bool = False
+    ) -> bool:
+        self.log(
+            f"[sched] 执行整备全流程（{'自动' if auto else '测试'}）（{reason}）"
+        )
+        if winutil.is_desktop_locked():
+            self.log("[sched] 当前为锁屏/安全桌面，跳过")
+            self.notify("整备全流程未执行", "当前锁屏，未执行", error=True)
+            return False
+        accounts = self._selected_accounts(account_keys)
+        if not accounts:
+            self.log("[sched] 整备全流程没有可执行账号")
+            self.notify("整备全流程未执行", "没有可执行账号", error=True)
+            return False
+        done_labels: list[str] = []
+        for account in accounts:
+            cancel.check()
+            try:
+                result = self.launcher.run_arrange_flow(account, auto=auto)
+                done_labels.append(account["label"])
+                self.log(f"[sched] {account['label']} 整备全流程结果: {result}")
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[sched] {account['label']} 整备全流程失败: {exc}")
+                self.notify(f"{account['label']} 整备全流程失败", str(exc), error=True)
+        if done_labels:
+            self.notify("整备全流程完成", "、".join(done_labels))
+        else:
+            self.notify("整备全流程未执行", "全部账号失败或未执行", error=True)
+        return bool(done_labels)
+
     def _run_exchange_only_phase(self, reason: str, account_keys) -> bool:
         self.log(f"[sched] 执行仅兑换（{reason}）")
         if winutil.is_desktop_locked():
@@ -562,6 +724,7 @@ class ScheduleManager:
                 done_labels.append(account["label"])
                 results[account["key"]] = result
                 self.log(f"[sched] {account['label']} 仅制造领取完成")
+                self._maybe_queue_arrange_flow(account, result)
             except RunCancelled:
                 raise
             except Exception as exc:
@@ -606,6 +769,54 @@ class ScheduleManager:
                     daemon=True,
                 ).start()
                 return
+
+    def _clear_overdue_points(self, reason: str = "取消") -> None:
+        """清除当前时刻及之前已到点的待补跑排程，避免下次启动重复补跑。
+
+        - 内存里的 self.points / self.qm_points：只保留未来点
+        - state.json：_restore 只把未来点载入内存、过期点仍留在文件里，
+          所以取消后必须用清理后的列表重写 state.json
+        """
+        now = datetime.now()
+
+        def split(items):
+            kept: list[dict] = []
+            dropped = 0
+            for point in items or []:
+                if not isinstance(point, dict):
+                    continue
+                try:
+                    at = datetime.fromisoformat(str(point.get("at")))
+                except Exception:
+                    continue
+                if at <= now:
+                    dropped += 1
+                else:
+                    kept.append(point)
+            return kept, dropped
+
+        self.points, dropped_mem_p = split(self.points)
+        self.qm_points, dropped_mem_q = split(self.qm_points)
+        dropped_file = 0
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            _kp, dp = split(data.get("points", []))
+            _kq, dq = split(data.get("qm_points", []))
+            dropped_file = dp + dq
+        except Exception:
+            pass
+        self._apply(self.points)
+        self._apply_qm()
+        self._save()
+        removed = max(dropped_mem_p + dropped_mem_q, dropped_file)
+        if removed:
+            self.log(
+                f"[sched] {reason}：已清除 {removed} 个当前时刻前/已到点的"
+                f"待补跑排程，保留未来排程 "
+                f"{len(self.points) + len(self.qm_points)} 个"
+            )
+        else:
+            self.log(f"[sched] {reason}：没有需要清除的过期排程")
 
     def set_points(self, points: list[dict], mode: str | None = None) -> None:
         self.mode = "per_account"
