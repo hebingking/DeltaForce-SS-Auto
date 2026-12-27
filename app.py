@@ -132,9 +132,13 @@ def make_tray_image():
 def tray_main(config, logger, reader, schedule) -> None:
     import pystray
 
-    from gui import SettingsWindow
+    from PySide6.QtWidgets import QApplication
 
-    window = SettingsWindow(config, logger.info, reader, schedule, BASE_DIR)
+    import gui_qt
+
+    qt_app = QApplication.instance() or QApplication(sys.argv)
+    qt_app.setStyleSheet(gui_qt.QSS)
+    window = gui_qt.QtSettingsWindow(config, logger.info, reader, schedule, BASE_DIR)
     holder: dict = {}
 
     def notify(title, message, error=False):
@@ -154,7 +158,7 @@ def tray_main(config, logger, reader, schedule) -> None:
     schedule.notify = notify
 
     def show_window(_icon=None, _item=None):
-        window.root.after(0, window.show)
+        window.show_requested.emit()
 
     def show_points():
         show_window()
@@ -178,7 +182,7 @@ def tray_main(config, logger, reader, schedule) -> None:
         except Exception:
             pass
         try:
-            window.root.after(0, window.close_for_exit)
+            window.close_requested.emit()
         except Exception:
             pass
 
@@ -212,7 +216,7 @@ def tray_main(config, logger, reader, schedule) -> None:
     logger.info("[app] 托盘程序已启动（F12 取消已启用）")
     threading.Thread(target=icon.run, daemon=True).start()
     window.show()
-    window.root.mainloop()
+    qt_app.exec()
     try:
         icon.stop()
     except Exception:

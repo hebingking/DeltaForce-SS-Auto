@@ -35,3 +35,7 @@ _test_bag_detect.py
 _tmp_capture_pages.py
 _tmp_capture_pages.ps1
 *.miora
+dist_ui/
+build_ui/
+dist_ui_b/
+build_ui_b/
