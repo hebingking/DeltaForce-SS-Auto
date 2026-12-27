@@ -2,13 +2,13 @@
 
 > GitHub 仓库：DeltaForce-SS-Auto；本地可执行文件和计划任务仍为 `orc-sjz`。
 
-Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进入大厅/特勤处，读取四个工位的生产倒计时，按完成时间安排下一轮；同时支持 QQ/微信及多个 QQ 账号、WeGame 切换用户、交易行子弹兑换、领取与制作、F12 取消、托盘常驻和无人值守。
+Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进入大厅/特勤处，读取四个工位的生产倒计时，按完成时间安排下一轮；同时支持 QQ/微信及多个 QQ 账号、WeGame 切换用户、交易行子弹兑换、领取与制作、周日领券、制式套装空闲跑图、防具台整理仓库、仓库整备、整备全流程（含防具台达标后自动触发）、F12 取消、托盘常驻和无人值守。
 
-> 当前版本：**v0.09.7**  
-> Release：https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.09.7  
+> 当前版本：**v0.10**  
+> Release：https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.10  
 > 源码：https://github.com/hebingking/DeltaForce-SS-Auto
 >
-> 本文档与 v0.09.7 的 exe 一致。
+> 本文档与 v0.10 的 exe 一致。
 
 > 本项目是个人使用的桌面自动化工具，不提供游戏修改、注入或破解功能。使用前请阅读文末免责声明。
 
@@ -46,7 +46,7 @@ Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进�
 
 ## 下载与安装（exe）
 
-1. 从 [v0.09.6 Release](https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.09.6) 下载 `orc-sjz.exe`
+1. 从 [v0.10 Release](https://github.com/hebingking/DeltaForce-SS-Auto/releases/tag/v0.10) 下载 `orc-sjz.exe`
 2. 将仓库里的 [`config.example.json`](config.example.json) 复制为同目录的 `config.json`
 3. 打开 `config.json`，至少确认：
    - `wegeame_exe`：你的 WeGame 安装路径
@@ -57,7 +57,7 @@ Windows 桌面自动化工具：自动启动 WeGame → 三角洲行动 → 进�
 
 运行后程序在托盘常驻，主界面可保存配置、立即执行、取消当前流程和查看日志。
 
-> Release 里的 `orc-sjz.exe` 为 v0.09.6 构建，106,876,453 字节，SHA-256：`701f9a18331fdc854a9bf2835aa661c21b5515f43f0fbe555ddd36f35e8005a9`。
+> Release 里的 `orc-sjz.exe` 为 v0.10 构建，107,685,424 字节，SHA-256：`2ecca2b2cc2df7eb188ecf5959f53e4d6d2cefef7ee41f82e36b4884cc53a940`。
 
 ---
 
