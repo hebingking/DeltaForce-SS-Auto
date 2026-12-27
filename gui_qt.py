@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtGui import QFont, QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -149,6 +149,11 @@ QTabBar::tab:selected { background: #ffffff; color: #1769c2; font-weight: 600; }
 """
 
 
+def _icon_path() -> Path:
+    base = getattr(sys, "_MEIPASS", None) or str(Path(__file__).resolve().parent)
+    return Path(base) / "assets" / "icon.ico"
+
+
 def _muted(text: str) -> QLabel:
     label = QLabel(text)
     label.setObjectName("muted")
@@ -260,6 +265,9 @@ class QtSettingsWindow(QMainWindow):
         self._dash_values: dict[str, QLabel] = {}
         self._dash_recent_text = ""
         self.setWindowTitle("三角洲特勤处助手")
+        icon_file = _icon_path()
+        if icon_file.exists():
+            self.setWindowIcon(QIcon(str(icon_file)))
         self.resize(1280, 820)
         self.setMinimumSize(1000, 680)
         self.show_requested.connect(self.show)

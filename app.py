@@ -118,7 +118,20 @@ def acquire_instance():
     return handle
 
 
+def _asset_path(rel: str):
+    base = getattr(sys, "_MEIPASS", None) or str(Path(__file__).resolve().parent)
+    return Path(base) / rel
+
+
 def make_tray_image():
+    try:
+        from PIL import Image
+
+        icon_file = _asset_path("assets/icon.ico")
+        if icon_file.exists():
+            return Image.open(icon_file).convert("RGBA")
+    except Exception:
+        pass
     from PIL import Image, ImageDraw
 
     image = Image.new("RGB", (64, 64), (14, 16, 20))
@@ -132,12 +145,15 @@ def make_tray_image():
 def tray_main(config, logger, reader, schedule) -> None:
     import pystray
 
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
     import gui_qt
 
     qt_app = QApplication.instance() or QApplication(sys.argv)
     qt_app.setStyleSheet(gui_qt.QSS)
+    if gui_qt._icon_path().exists():
+        qt_app.setWindowIcon(QIcon(str(gui_qt._icon_path())))
     window = gui_qt.QtSettingsWindow(config, logger.info, reader, schedule, BASE_DIR)
     holder: dict = {}
 
