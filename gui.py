@@ -1507,16 +1507,26 @@ class SettingsWindow:
             ),
             None,
         )
-        if item is None or str(item.get("game_name") or "").strip():
+        if item is None:
             return
         label = str(item.get("label") or key)
-        messagebox.showinfo(
-            "局内昵称未配置",
-            f"账号「{label}」未在「账号管理」配置局内昵称（游戏名字），\n"
-            "请先填写后再跑制式套装。",
-            parent=self.root,
-        )
-        self._open_account_manager()
+        if not str(item.get("game_name") or "").strip():
+            messagebox.showinfo(
+                "局内昵称未配置",
+                f"账号「{label}」未在「账号管理」配置局内昵称（游戏名字），\n"
+                "请先填写后再跑制式套装。",
+                parent=self.root,
+            )
+            self._open_account_manager()
+            return
+        if not str(item.get("down_key") or "").strip():
+            messagebox.showinfo(
+                "C4 键位未配置",
+                f"账号「{label}」未在「账号管理」配置 C4 键位，\n"
+                "请先填写后再跑制式套装。",
+                parent=self.root,
+            )
+            self._open_account_manager()
 
     def _run_ticket_test(self) -> None:
         # 测试只按「跑图账号」勾选执行；不受「空闲时自动跑制式套装」总开关影响
@@ -1530,19 +1540,30 @@ class SettingsWindow:
                 parent=self.root,
             )
             return
-        missing: list[str] = []
+        missing_name: list[str] = []
+        missing_key: list[str] = []
         for item in self.config.get("accounts", {}).get("items", []):
             key = str(item.get("key") or "")
             var = self.ticket_account_vars.get(key)
             if var is None or not var.get():
                 continue
+            label = str(item.get("label") or key)
             if not str(item.get("game_name") or "").strip():
-                missing.append(str(item.get("label") or key))
-        if missing:
+                missing_name.append(label)
+            if not str(item.get("down_key") or "").strip():
+                missing_key.append(label)
+        if missing_name or missing_key:
+            lines: list[str] = []
+            if missing_name:
+                lines.append(
+                    "未配置局内昵称（游戏名字）：" + "、".join(missing_name)
+                )
+            if missing_key:
+                lines.append("未配置 C4 键位：" + "、".join(missing_key))
             messagebox.showinfo(
-                "局内昵称未配置",
-                "以下账号未在「账号管理」配置局内昵称（游戏名字）：\n"
-                + "、".join(missing)
+                "跑图账号信息未填写",
+                "以下账号在「账号管理」里未填写完整：\n"
+                + "\n".join(lines)
                 + "\n\n请先在「账号管理」里填写后再测试。",
                 parent=self.root,
             )
@@ -1878,6 +1899,8 @@ class AccountManager:
         self.pending_secrets: dict[str, str | None] = {}
         self.current_key: str | None = None
         self.form_snapshot: tuple | None = None
+        self._down_key_capturing = False
+        self._down_key_prev = ""
 
         self.top = tk.Toplevel(window.root)
         self.top.title("账号管理")
@@ -2046,30 +2069,54 @@ class AccountManager:
             foreground="#666666",
         ).grid(row=3, column=3, columnspan=3, sticky="w", pady=3)
 
-        ttk.Label(form, text="密码").grid(
+        ttk.Label(form, text="C4 键位").grid(
             row=4, column=0, sticky="w", pady=3
+        )
+        self.down_key_var = tk.StringVar()
+        self.down_key_entry = ttk.Entry(
+            form, textvariable=self.down_key_var, width=16
+        )
+        self.down_key_entry.grid(
+            row=4,
+            column=1,
+            columnspan=2,
+            sticky="ew",
+            padx=(4, 12),
+            pady=3,
+        )
+        self.down_key_entry.bind("<Button-1>", self._begin_down_key_capture)
+        self.down_key_entry.bind("<KeyPress>", self._capture_down_key)
+        self.down_key_entry.bind("<FocusOut>", self._end_down_key_capture)
+        ttk.Label(
+            form,
+            text="点一下输入框再按游戏里绑定的 C4 技能键（必填）",
+            foreground="#666666",
+        ).grid(row=4, column=3, columnspan=3, sticky="w", pady=3)
+
+        ttk.Label(form, text="密码").grid(
+            row=5, column=0, sticky="w", pady=3
         )
         ttk.Entry(
             form, textvariable=self.pwd_var, show="*"
-        ).grid(row=4, column=1, sticky="ew", padx=(4, 12), pady=3)
+        ).grid(row=5, column=1, sticky="ew", padx=(4, 12), pady=3)
         ttk.Checkbutton(
             form, text="保存密码", variable=self.save_pwd_var
-        ).grid(row=4, column=2, sticky="w", pady=3)
+        ).grid(row=5, column=2, sticky="w", pady=3)
         ttk.Button(
             form, text="清除已保存密码", command=self._clear_password
-        ).grid(row=4, column=3, sticky="w", padx=(4, 12), pady=3)
+        ).grid(row=5, column=3, sticky="w", padx=(4, 12), pady=3)
         ttk.Label(form, textvariable=self.pwd_status_var).grid(
-            row=4, column=4, columnspan=2, sticky="w", pady=3
+            row=5, column=4, columnspan=2, sticky="w", pady=3
         )
         ttk.Label(form, textvariable=self.uid_status_var).grid(
-            row=5, column=0, columnspan=6, sticky="w", pady=3
+            row=6, column=0, columnspan=6, sticky="w", pady=3
         )
         ttk.Label(
             form,
             text="密码用 Windows DPAPI 加密保存在本机，"
             "不写入配置/日志/分享包；换电脑需重填。",
             foreground="#666666",
-        ).grid(row=6, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        ).grid(row=7, column=0, columnspan=6, sticky="w", pady=(4, 0))
         self.pwd_var.trace_add("write", self._on_password_edit)
 
         buttons = ttk.Frame(outer)
@@ -2186,6 +2233,8 @@ class AccountManager:
         else:
             self.matches_var.set(str(matches))
         self.game_name_var.set(str(item.get("game_name") or ""))
+        self._down_key_capturing = False
+        self.down_key_var.set(str(item.get("down_key") or ""))
         self.enabled_var.set(bool(item.get("enabled", True)))
         self.pwd_var.set("")
         self.save_pwd_var.set(False)
@@ -2212,6 +2261,8 @@ class AccountManager:
         self.switch_var.set(self.SWITCH_CHOICES[1][0])
         self.matches_var.set("")
         self.game_name_var.set("")
+        self._down_key_capturing = False
+        self.down_key_var.set("")
         self.enabled_var.set(True)
         self.pwd_var.set("")
         self.save_pwd_var.set(False)
@@ -2225,6 +2276,7 @@ class AccountManager:
             "填写显示名、WeGame QQ（QQ/微信都可绑定同一平台号）；"
             "微信自动切换时匹配文本要填弹窗里的微信昵称；"
             "局内昵称填游戏内左下角小队列表里的本人名字（制式套装跑图识别黄色+用）；"
+            "C4 键位点一下输入框再按游戏里绑定的自倒技能键；"
             "需要保存密码时输入密码会自动勾选「保存密码」。"
         )
 
@@ -2241,6 +2293,77 @@ class AccountManager:
             if self.current_key:
                 self.pwd_status_var.set("待保存")
 
+    # ---------- 自倒键位捕获 ----------
+    DOWN_KEY_PLACEHOLDER = "请按键…"
+
+    @staticmethod
+    def _normalize_down_key_event(event) -> str | None:
+        """把 tkinter 按键事件转成 winutil.press_key 可用的键名；不支持的键返回 None"""
+        keysym = str(getattr(event, "keysym", "") or "")
+        low = keysym.lower()
+        if low in (
+            "shift_l", "shift_r", "control_l", "control_r", "alt_l", "alt_r",
+            "caps_lock", "num_lock", "meta_l", "meta_r", "super_l", "super_r",
+            "win_l", "win_r", "iso_level3_shift",
+        ):
+            return None
+        mapping = {
+            "space": "space",
+            "tab": "tab",
+            "return": "enter",
+            "kp_enter": "enter",
+            "escape": "escape",
+            "backspace": "backspace",
+            "delete": "delete",
+        }
+        if low in mapping:
+            return mapping[low]
+        if len(low) == 1 and (low.isalpha() or low.isdigit()):
+            return low
+        if low.startswith("f") and low[1:].isdigit() and 1 <= int(low[1:]) <= 12:
+            return low
+        return None
+
+    @classmethod
+    def _is_valid_down_key(cls, value: str) -> bool:
+        value = str(value or "").strip().lower()
+        if not value:
+            return True
+        if value in ("space", "tab", "enter", "escape", "backspace", "delete"):
+            return True
+        if len(value) == 1 and (value.isalpha() or value.isdigit()):
+            return True
+        if value.startswith("f") and value[1:].isdigit() and 1 <= int(value[1:]) <= 12:
+            return True
+        return False
+
+    def _begin_down_key_capture(self, _event=None):
+        self._down_key_capturing = True
+        self._down_key_prev = self.down_key_var.get()
+        self.down_key_var.set(self.DOWN_KEY_PLACEHOLDER)
+        self.down_key_entry.focus_set()
+        try:
+            self.down_key_entry.icursor("end")
+        except Exception:
+            pass
+        return "break"
+
+    def _capture_down_key(self, event):
+        if not self._down_key_capturing:
+            return "break"
+        key = self._normalize_down_key_event(event)
+        if key is None:
+            return "break"
+        self.down_key_var.set(key)
+        self._down_key_capturing = False
+        return "break"
+
+    def _end_down_key_capture(self, _event=None) -> None:
+        if not getattr(self, "_down_key_capturing", False):
+            return
+        self._down_key_capturing = False
+        self.down_key_var.set(getattr(self, "_down_key_prev", ""))
+
     def _capture_form_snapshot(self) -> None:
         self.form_snapshot = (
             self.label_var.get(),
@@ -2250,6 +2373,7 @@ class AccountManager:
             self.switch_var.get(),
             self.matches_var.get(),
             self.game_name_var.get(),
+            self.down_key_var.get(),
             bool(self.enabled_var.get()),
             self.pwd_var.get(),
             bool(self.save_pwd_var.get()),
@@ -2266,6 +2390,7 @@ class AccountManager:
             self.switch_var.get(),
             self.matches_var.get(),
             self.game_name_var.get(),
+            self.down_key_var.get(),
             bool(self.enabled_var.get()),
             self.pwd_var.get(),
             bool(self.save_pwd_var.get()),
@@ -2365,6 +2490,24 @@ class AccountManager:
                 )
                 return False
 
+        down_key = self.down_key_var.get().strip().lower()
+        if down_key == self.DOWN_KEY_PLACEHOLDER.lower():
+            down_key = ""
+        if not down_key:
+            messagebox.showerror(
+                "账号错误",
+                "请填写 C4 键位：点一下「C4 键位」输入框，再按游戏里绑定的自倒技能键",
+                parent=self.top,
+            )
+            return False
+        if not self._is_valid_down_key(down_key):
+            messagebox.showerror(
+                "账号错误",
+                "C4 键位只支持 字母/数字/space/tab/enter/escape/backspace/delete/F1~F12",
+                parent=self.top,
+            )
+            return False
+
         data = (
             next(
                 (
@@ -2387,6 +2530,7 @@ class AccountManager:
         data["switch"] = switch
         data["matches"] = matches
         data["game_name"] = self.game_name_var.get().strip()
+        data["down_key"] = down_key
         data["enabled"] = bool(self.enabled_var.get())
         data.pop("match", None)
 
@@ -2507,6 +2651,14 @@ class AccountManager:
                 messagebox.showerror(
                     "账号错误",
                     f"账号「{label}」选择了 WeGame 切换，但未填写 WeGame QQ",
+                    parent=self.top,
+                )
+                return False
+            if not str(item.get("down_key") or "").strip():
+                messagebox.showerror(
+                    "账号错误",
+                    f"账号「{label}」未填写 C4 键位："
+                    "点一下「C4 键位」输入框，再按游戏里绑定的自倒技能键",
                     parent=self.top,
                 )
                 return False

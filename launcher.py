@@ -504,6 +504,9 @@ class Launcher:
         """距离最近工位完工时间超过阈值（小时）时，视为空闲窗口，执行跑图。"""
         if not self.ticket_run.account_enabled(account):
             return False
+        if not str((account or {}).get("down_key") or "").strip():
+            self.log("[ticket] 账号未配置 C4 键位，跳过自动跑图")
+            return False
         threshold = self.ticket_run.min_free_hours()
         if threshold <= 0:
             return False
@@ -966,6 +969,9 @@ class Launcher:
             return False
         if not str(self._arrange_flow_section().get("pak_dir") or "").strip():
             self.log("[flow] 未填写整备 pak 目录（arrange_flow.pak_dir），跳过自动整备")
+            return False
+        if not str((account or {}).get("down_key") or "").strip():
+            self.log("[flow] 账号未配置 C4 键位，跳过自动整备")
             return False
         target = self.arrange_flow_craft_target()
         count = self.arrange_craft_count(account)

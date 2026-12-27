@@ -1695,6 +1695,14 @@ class TicketRunRunner:
             self.log(
                 "[ticket] 该账号未配置局内昵称，倒地后只用「等待救援」兜底"
             )
+        # C4 键位：账号管理里配置（点输入框按键捕获），必填，不再默认 v
+        down_key = str((account or {}).get("down_key") or "").strip().lower()
+        if not down_key:
+            raise TicketRunError("该账号未配置 C4 键位，请先在「账号管理」里填写")
+        try:
+            winutil._vk_for(down_key)
+        except Exception:
+            raise TicketRunError(f"账号配置的 C4 键位「{down_key}」不支持")
         # 先确认背包已关闭（按 Tab 关闭失败时补按）
         for _ in range(3):
             try:
@@ -1706,14 +1714,14 @@ class TicketRunRunner:
             self.log("[ticket] 背包仍打开，再按一次 Tab")
             winutil.press_key("tab")
             time.sleep(0.8)
-        self.log("[ticket] 视角下压到底并按 V 释放技能自倒")
+        self.log(f"[ticket] 视角下压到底并按 {down_key.upper()} 释放技能自倒")
         winutil.move_mouse_rel(0, 2000, steps=20)
         time.sleep(0.35)
 
         downed = False
         for attempt in range(3):
             cancel.check()
-            winutil.press_key("v")
+            winutil.press_key(down_key)
             deadline = time.time() + 12
             while time.time() < deadline:
                 cancel.check()
@@ -1737,12 +1745,14 @@ class TicketRunRunner:
                 time.sleep(0.6)
             if downed:
                 break
-            self.log(f"[ticket] 按 V 后未检测到倒地（第{attempt + 1}次），准备重试")
+            self.log(
+                f"[ticket] 按 {down_key.upper()} 后未检测到倒地（第{attempt + 1}次），准备重试"
+            )
             winutil.move_mouse_rel(0, 400, steps=4)
             time.sleep(0.3)
         if not downed:
             self._dump(game, "down_fail")
-            raise TicketRunError("按 V 后未进入倒地/等待救援状态")
+            raise TicketRunError(f"按 {down_key.upper()} 后未进入倒地/等待救援状态")
         self.log("[ticket] 已进入倒地/等待救援")
         if not name:
             return

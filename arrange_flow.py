@@ -1211,7 +1211,10 @@ class ArrangeFlowRunner:
                 or health_re.search(text)
                 or any(k in text for k in IN_GAME_KEYWORDS)
             ):
-                self.log("[flow] 已进图（局内 HUD 可见），跳过扣子弹，直接视角下压 + V 自倒")
+                self.log(
+                    "[flow] 已进图（局内 HUD 可见），跳过扣子弹，直接视角下压 + "
+                    f"{str((account or {}).get('down_key') or '?').strip().upper()} 自倒"
+                )
                 try:
                     ticket._down_self_and_wait(game, account, stop_on_result=True)
                 except MatchResultReached:
