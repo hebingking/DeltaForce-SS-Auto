@@ -21,6 +21,8 @@ OP_SELECT_RATIO = (0.1526, 0.7675)
 PLAN_BUTTON_RATIO = (0.7833, 0.8792)
 # 仓库/背包页安全箱图标区域（拖拽落点兜底）
 SAFEBOX_ICON_RATIO = (0.4167, 0.8292)
+# 安全箱选择页档位（界面从上到下；安全箱已过期时从下往上逐个点，出现「使用」就点）
+SAFEBOX_TIERS = ("基础安全箱", "进阶安全箱", "高级安全箱", "顶级安全箱")
 
 # 基准宽高比（2560×1600 / 1920×1200 等 16:10 画面）；
 # 16:10 机器完全沿用上面的固定比例坐标，其它比例（如 16:9）改用 OCR 锚点定位。
@@ -75,6 +77,48 @@ def _name_match(target: str, text: str) -> float:
     if target in text or text in target:
         return 1.0
     return SequenceMatcher(None, target, text).ratio()
+
+
+def estimate_vouchers(state: dict | None, now: datetime | None = None) -> dict:
+    """按恢复记录 + 恢复周期推算当前预计新兵券。
+
+    返回 {"count": int|None, "next_recover_at": datetime|None, "full": bool}：
+      count：当前预计张数（无记录时为 None）；
+      next_recover_at：下一张恢复时间；已满 max（10 张）或记录里没有时为 None；
+      full：是否已满（满后不再恢复，界面不显示恢复时间）。
+    """
+    if not isinstance(state, dict) or state.get("remaining") is None:
+        return {"count": None, "next_recover_at": None, "full": False}
+    try:
+        remaining = int(state.get("remaining"))
+        max_v = int(state.get("max") or 10)
+        hours = float(state.get("recover_hours") or 4)
+    except (TypeError, ValueError):
+        return {"count": None, "next_recover_at": None, "full": False}
+    max_v = max(1, max_v)
+    if remaining >= max_v:
+        return {"count": max_v, "next_recover_at": None, "full": True}
+    next_dt = None
+    if state.get("next_recover_at"):
+        try:
+            next_dt = datetime.fromisoformat(str(state["next_recover_at"]))
+        except Exception:
+            next_dt = None
+    if next_dt is None:
+        return {"count": remaining, "next_recover_at": None, "full": False}
+    now = now or datetime.now()
+    if now < next_dt:
+        return {"count": remaining, "next_recover_at": next_dt, "full": False}
+    interval = timedelta(hours=hours if hours > 0 else 4.0)
+    steps = 1 + int((now - next_dt) // interval)
+    count = min(max_v, remaining + steps)
+    if count >= max_v:
+        return {"count": max_v, "next_recover_at": None, "full": True}
+    return {
+        "count": count,
+        "next_recover_at": next_dt + interval * steps,
+        "full": False,
+    }
 
 
 class TicketRunRunner:
@@ -132,42 +176,63 @@ class TicketRunRunner:
             value = 5
         return max(1, value)
 
-    # ---------- 新兵券恢复进度 ----------
+    # ---------- 新兵券恢复进度（按账号分别记录） ----------
     def _state_path(self):
         return BASE_DIR / "ticket_state.json"
 
-    def load_recovery_state(self) -> dict:
+    def load_recovery_states(self) -> dict[str, dict]:
+        """读取全部账号的券恢复记录 {账号key: 记录}。
+
+        旧版单条记录（顶层 remaining/next_recover_at，没有 accounts 层）不知道属于哪个
+        账号，直接忽略；该账号下次跑完会按新格式重新写入。
+        """
         try:
             data = json.loads(
                 self._state_path().read_text(encoding="utf-8")
             )
-            return data if isinstance(data, dict) else {}
         except Exception:
             return {}
+        if not isinstance(data, dict):
+            return {}
+        accounts = data.get("accounts")
+        if not isinstance(accounts, dict):
+            return {}
+        return {str(k): v for k, v in accounts.items() if isinstance(v, dict)}
 
-    def save_recovery_state(self, state: dict) -> None:
+    def load_recovery_state(self, account_key: str = "") -> dict:
+        return self.load_recovery_states().get(str(account_key or ""), {})
+
+    def save_recovery_states(self, states: dict[str, dict]) -> None:
         try:
             path = self._state_path()
             temp = path.with_suffix(".json.tmp")
             temp.write_text(
-                json.dumps(state, ensure_ascii=False, indent=2),
+                json.dumps({"accounts": states}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             temp.replace(path)
         except Exception as exc:
             self.log(f"[ticket] 保存券恢复记录失败: {exc}")
 
-    def recovery_ready(self, now: datetime | None = None) -> bool:
-        """按本地记录判断是否已到 ≥min_vouchers 张的预计时间（无记录时放行去实测）。"""
-        state = self.load_recovery_state()
+    def save_recovery_state(self, state: dict, account_key: str = "") -> None:
+        states = self.load_recovery_states()
+        states[str(account_key or "")] = state
+        self.save_recovery_states(states)
+
+    def recovery_ready(
+        self, now: datetime | None = None, account_key: str = ""
+    ) -> bool:
+        """按该账号的本地记录判断是否已到 ≥min_vouchers 张（无记录时放行去实测）。"""
+        state = self.load_recovery_state(account_key)
         if not state:
             return True
+        now = now or datetime.now()
+        est = estimate_vouchers(state, now)
+        count = est["count"]
+        if count is None:
+            return True
         min_v = self.min_vouchers_to_run()
-        try:
-            remaining = int(state.get("remaining", 0))
-        except (TypeError, ValueError):
-            remaining = 0
-        if remaining >= min_v:
+        if count >= min_v:
             return True
         ready_at = state.get("ready_at")
         if not ready_at:
@@ -176,12 +241,12 @@ class TicketRunRunner:
             ready_dt = datetime.fromisoformat(str(ready_at))
         except Exception:
             return True
-        now = now or datetime.now()
         if now >= ready_dt:
             return True
         self.log(
             f"[ticket] 预计新兵券 {ready_at} 才恢复到 {min_v} 张"
-            f"（当前记录剩余 {remaining} 张），跳过本次空闲跑图"
+            f"（当前记录剩余 {int(state.get('remaining', 0))} 张，"
+            f"预计现在 {count} 张），跳过本次空闲跑图"
         )
         return False
 
@@ -190,10 +255,13 @@ class TicketRunRunner:
         info: dict | None,
         read_at: datetime | None = None,
         count_override: int | None = None,
+        account: dict | None = None,
     ) -> dict:
-        """记录券恢复基准：优先用游戏页面上的下一张倒计时，否则从当前时间起算。"""
+        """记录该账号的券恢复基准：优先用游戏页面上的下一张倒计时，否则从当前时间起算。"""
         if not info or info.get("count") is None:
             return {}
+        key = str((account or {}).get("key") or "")
+        label = str((account or {}).get("label") or key or "默认")
         max_v = int(info.get("max") or 10)
         count = int(
             info.get("count") if count_override is None else count_override
@@ -206,22 +274,30 @@ class TicketRunRunner:
         read_at = read_at or now
         next_in = info.get("next_in")
         if count >= max_v:
+            # 满 10 张：不再恢复，下一张/可跑时间都不需要记录
             next_recover_at = None
+            ready_at = None
         elif next_in is not None:
             # 方案B：游戏显示的下一张恢复倒计时（不因跑图重置）
             next_recover_at = read_at + timedelta(seconds=float(next_in))
             if next_recover_at < now - timedelta(minutes=1):
                 next_recover_at = now + timedelta(seconds=float(next_in))
+            ready_at = (
+                now
+                if count >= min_v
+                else next_recover_at + interval * (min_v - count - 1)
+            )
         else:
             # 方案A兜底：从跑完时刻起每 recover_hours 一张
             next_recover_at = now + interval
-        if count >= min_v:
-            ready_at = now
-        elif next_recover_at is None:
-            ready_at = None
-        else:
-            ready_at = next_recover_at + interval * (min_v - count - 1)
+            ready_at = (
+                now
+                if count >= min_v
+                else next_recover_at + interval * (min_v - count - 1)
+            )
         state = {
+            "account": key,
+            "label": label,
             "last_finish_at": now.isoformat(timespec="seconds"),
             "remaining": count,
             "max": max_v,
@@ -237,16 +313,21 @@ class TicketRunRunner:
             ),
             "updated_at": now.isoformat(timespec="seconds"),
         }
-        self.save_recovery_state(state)
-        if count >= min_v:
+        self.save_recovery_state(state, key)
+        if count >= max_v:
             self.log(
-                f"[ticket] 券恢复记录：剩余 {count}/{max_v} 张，"
+                f"[ticket] 券恢复记录（{label}）：剩余 {count}/{max_v} 张，"
+                f"已满不再恢复"
+            )
+        elif count >= min_v:
+            self.log(
+                f"[ticket] 券恢复记录（{label}）：剩余 {count}/{max_v} 张，"
                 f"已达 {min_v} 张门槛，可随时跑"
                 f"（每 {hours:g} 小时恢复 1 张）"
             )
         else:
             self.log(
-                f"[ticket] 券恢复记录：剩余 {count}/{max_v} 张，"
+                f"[ticket] 券恢复记录（{label}）：剩余 {count}/{max_v} 张，"
                 f"下一张 {state['next_recover_at']}，"
                 f"预计 {min_v} 张可跑时间 {state['ready_at']}"
                 f"（每 {hours:g} 小时恢复 1 张）"
@@ -441,14 +522,16 @@ class TicketRunRunner:
                 result["max"] = int(max_text)
         return result
 
-    def _safebox_count(self, lines) -> int | None:
+    @staticmethod
+    def _parse_safebox(lines) -> tuple[int | None, int | None]:
+        """从 OCR 行里解析「安全箱: x/N」→ (当前占用 x, 容量 N)"""
         for line in lines:
             text = normalize(line.text)
             if "安全箱" not in text:
                 continue
             match = SAFEBOX_RE.search(text) or VOUCHER_RE.search(text)
             if match:
-                return int(match.group(1))
+                return int(match.group(1)), int(match.group(2))
         # 兜底：安全箱文字与数字分成两行
         for line in lines:
             if "安全箱" not in normalize(line.text):
@@ -461,7 +544,52 @@ class TicketRunRunner:
                 if not match:
                     continue
                 if abs(other.cy - line.cy) < 45 and other.cx > line.cx - 30:
-                    return int(match.group(1))
+                    return int(match.group(1)), int(match.group(2))
+        return None, None
+
+    def _safebox_info(self, lines, game=None) -> tuple[int | None, int | None]:
+        """读仓库页「安全箱: x/N」→ (当前占用 x, 容量 N)。
+
+        整屏 OCR 偶尔把小字「0/9」误读成「6/0」（分母 0 不合法，23:27 实测）；
+        校验不通过时对安全箱标签附近局部放大再 OCR 一次。
+        """
+        count, cap = self._parse_safebox(lines)
+        if count is not None and cap and 0 <= count <= cap:
+            return count, cap
+        if game is None:
+            return count, cap
+        anchor = None
+        for line in lines:
+            if "安全箱" in normalize(line.text):
+                anchor = line
+                break
+        if anchor is None:
+            return count, cap
+        h = anchor.height or 30.0
+        region = (
+            int(anchor.left - h * 2),
+            int(anchor.cy - h * 1.4),
+            int(anchor.right + h * 12),
+            int(anchor.cy + h * 1.4),
+        )
+        try:
+            _image, zoom_lines = self._ocr(game, region=region)
+        except Exception as exc:
+            self.log(f"[ticket] 安全箱数量局部 OCR 失败: {exc}")
+            return count, cap
+        z_count, z_cap = self._parse_safebox(zoom_lines)
+        if z_count is not None and z_cap and 0 <= z_count <= z_cap:
+            self.log(
+                f"[ticket] 安全箱数量整屏识别 {count}/{cap} 不可靠，"
+                f"局部放大识别为 {z_count}/{z_cap}"
+            )
+            return z_count, z_cap
+        return count, cap
+
+    def _safebox_count(self, lines) -> int | None:
+        count, cap = self._parse_safebox(lines)
+        if count is not None and cap and 0 <= count <= cap:
+            return count
         return None
 
     # ---------- 导航 ----------
@@ -1882,22 +2010,122 @@ class TicketRunRunner:
         self._dump(game, "warehouse_timeout")
         raise TicketRunError("等待进入仓库页超时（1 分钟）")
 
-    def _transfer_safebox(self, game) -> None:
-        for attempt in range(4):
+    def _find_safebox_expired(self, lines, size):
+        """在安全箱标签附近找「已过期」文字（门禁卡包过期提示在上方，不算）。
+
+        找到返回该 OCR 行（点击它=点安全箱图标区域，进入安全箱选择页）。
+        """
+        W, H = size
+        anchor = None
+        for line in lines:
+            if "安全箱" in normalize(line.text):
+                anchor = line
+                break
+        if anchor is None:
+            return None
+        best = None
+        for line in lines:
+            text = normalize(line.text)
+            if "过期" not in text:
+                continue
+            # 只看安全箱标签下方附近（图标区域），排除上方「高级门禁卡包已过期」
+            if line.cy < anchor.cy - 5 or line.cy - anchor.cy > H * 0.22:
+                continue
+            if abs(line.cx - anchor.cx) > W * 0.15:
+                continue
+            if best is None or line.cy < best.cy:
+                best = line
+        return best
+
+    def _fix_expired_safebox(self, game, lines, size) -> bool:
+        """安全箱图标显示「已过期」时：点图标 → 选择页从下往上逐个点档位 →
+        右侧出现「使用」就点 → Esc 回仓库。返回 True 表示处理过（调用方需重新 OCR）。"""
+        expired = self._find_safebox_expired(lines, size)
+        _count, cap = self._safebox_info(lines, game)
+        if expired is None and cap != 0:
+            return False
+        if expired is not None:
+            tx, ty = expired.cx, expired.cy
+            self.log(
+                f"[ticket] 安全箱显示「{normalize(expired.text)}」，"
+                f"点击图标区域 @({tx:.0f},{ty:.0f})"
+            )
+        else:
+            tx, ty = self._safebox_target(lines, size)
+            self.log(f"[ticket] 安全箱容量为 0，点击安全箱图标 @({tx:.0f},{ty:.0f})")
+        winutil.click_client(game.hwnd, tx, ty)
+        time.sleep(1.3)
+        # 从下往上：顶级 → 高级 → 进阶 → 基础（基础必然可用）
+        for tier in reversed(SAFEBOX_TIERS):
+            cancel.check()
+            try:
+                image, lines2 = self._ocr(game)
+            except Exception as exc:
+                self.log(f"[ticket] 安全箱选择页 OCR 失败: {exc}")
+                time.sleep(0.6)
+                continue
+            W2, _H2 = image.size
+            # 右侧详情标题也会出现档位名，取最左边（左侧列表）那个
+            cands = [
+                l for l in lines2
+                if tier in normalize(l.text) and l.cx < W2 * 0.35
+            ]
+            if not cands:
+                self.log(f"[ticket] 安全箱选择页未看到档位「{tier}」，试下一个")
+                continue
+            pick = min(cands, key=lambda l: l.cx)
+            self.log(f"[ticket] 点击安全箱档位「{tier}」@({pick.cx:.0f},{pick.cy:.0f})")
+            winutil.click_client(game.hwnd, pick.cx, pick.cy)
+            time.sleep(0.9)
+            try:
+                image, lines3 = self._ocr(game)
+            except Exception as exc:
+                self.log(f"[ticket] 安全箱选择页 OCR 失败: {exc}")
+                continue
+            W3, H3 = image.size
+            use_btn = self._find_short(
+                lines3, "使用", min_score=0.6, x_min=W3 * 0.5, y_min=H3 * 0.5
+            )
+            if use_btn is None:
+                self.log(f"[ticket] 档位「{tier}」右侧没有「使用」，试下一个档位")
+                continue
+            self.log(f"[ticket] 点击「使用」@({use_btn.cx:.0f},{use_btn.cy:.0f})（{tier}）")
+            winutil.click_client(game.hwnd, use_btn.cx, use_btn.cy)
+            time.sleep(1.2)
+            # 使用后可能直接回仓库，也可能还在选择页：按 Esc 回仓库并确认
+            for _ in range(4):
+                cancel.check()
+                try:
+                    image, lines4 = self._ocr(game)
+                except Exception as exc:
+                    self.log(f"[ticket] 回仓库 OCR 失败: {exc}")
+                    time.sleep(0.6)
+                    continue
+                if lines4 and self._page(lines4, image.size) == "warehouse":
+                    self.log(f"[ticket] 已选用「{tier}」并回到仓库页")
+                    return True
+                winutil.press_key("escape")
+                time.sleep(0.9)
+            self._dump(game, "safebox_use_fail")
+            raise TicketRunError("选择安全箱后未能回到仓库页")
+        self._dump(game, "safebox_expired_fail")
+        raise TicketRunError("安全箱已过期，但安全箱选择页里没有出现「使用」")
+
+    def _transfer_safebox(self, game) -> int | None:
+        """仓库页：先处理安全箱过期 → 直接按 Ctrl+F 转移全部 → 确认安全箱变 0/N。
+
+        返回读到的安全箱容量 N（「安全箱: 0/N」的分母）；读不到返回 None。
+        """
+        for attempt in range(5):
             cancel.check()
             image, lines = self._ocr(game)
             W, H = image.size
-            before = self._safebox_count(lines)
+            if attempt == 0 and self._fix_expired_safebox(game, lines, image.size):
+                image, lines = self._ocr(game)
+                W, H = image.size
+            before, cap = self._safebox_info(lines, game)
             if attempt == 0:
-                if is_16_10(image.size):
-                    tx, ty = (
-                        W * SAFEBOX_ICON_RATIO[0],
-                        H * SAFEBOX_ICON_RATIO[1],
-                    )
-                else:
-                    tx, ty = self._safebox_target(lines, image.size)
-                winutil.move_client(game.hwnd, tx, ty)
-                time.sleep(0.15)
+                # 到了仓库页直接按 Ctrl+F 转移全部，不需要把鼠标移到安全箱区域
                 winutil.press_ctrl("f")
                 self.log("[ticket] 仓库页按 Ctrl+F 转移全部")
             else:
@@ -1911,13 +2139,67 @@ class TicketRunRunner:
                     self.log("[ticket] 再次按 Ctrl+F 转移全部")
             time.sleep(1.1)
             image, lines = self._ocr(game)
-            after = self._safebox_count(lines)
-            self.log(f"[ticket] 安全箱数量 {before} → {after}")
+            after, cap_after = self._safebox_info(lines, game)
+            cap = cap_after or cap
+            self.log(f"[ticket] 安全箱数量 {before} → {after}（容量 {cap}）")
             if after == 0:
-                self.log("[ticket] 安全箱已变为 0/x，转移成功")
-                return
+                self.log(f"[ticket] 安全箱已变为 0/{cap if cap else 'x'}，转移成功")
+                return cap
         self._dump(game, "safebox_transfer_fail")
         raise TicketRunError("安全箱转移失败（安全箱仍不为 0）")
+
+    def _leave_to_lobby(self, game, timeout: float | None = None) -> bool:
+        """放弃战斗后回大厅（不进仓库）。
+
+        沿用旧 `_goto_warehouse` 的未知页处理：放弃战斗后游戏可能先弹「赛季通行证进度」页
+        （底部提示「空格 继续」，Esc 关不掉），不认识页面时每 5 秒按一次空格跳过；
+        行动基地漫游页按 Tab；带顶部页签的页面点「开始游戏」。
+        """
+        timeout = timeout or float(self.section.get("warehouse_timeout", 60) or 60)
+        deadline = time.time() + timeout
+        next_space = time.time() + 5
+        last_action = 0.0
+        while time.time() < deadline:
+            cancel.check()
+            try:
+                image, lines = self._ocr(game)
+            except Exception as exc:
+                self.log(f"[ticket] 回大厅 OCR 失败: {exc}")
+                time.sleep(0.8)
+                continue
+            if lines:
+                page = self._page(lines, image.size)
+                now = time.time()
+                if page == "lobby":
+                    return True
+                if page == "hub":
+                    if now - last_action > 1.4:
+                        self.log("[ticket] 处于行动基地漫游页，按 Tab 回到大厅主页")
+                        winutil.press_key("tab")
+                        last_action = now
+                        time.sleep(1.0)
+                    continue
+                if page == "nav_other":
+                    W, H = image.size
+                    tab = self._find_short(
+                        lines,
+                        "开始游戏",
+                        min_score=0.6,
+                        y_max=H * 0.14,
+                        x_min=W * 0.06,
+                        x_max=W * 0.32,
+                    )
+                    if tab is not None and now - last_action > 1.4:
+                        self._click_line(game, tab, "顶部「开始游戏」")
+                        last_action = now
+                        time.sleep(1.2)
+                        continue
+                if now >= next_space:
+                    self.log("[ticket] 未识别到大厅页，按空格跳过过渡")
+                    winutil.press_key("space")
+                    next_space = now + 5.0
+            time.sleep(0.8)
+        return False
 
     def _esc_to_lobby(self, game, timeout: float = 20.0) -> bool:
         deadline = time.time() + timeout
@@ -1975,8 +2257,22 @@ class TicketRunRunner:
         last_read_at: datetime | None = None
         consumed_since_read = False
         recorded_state: dict | None = None
+        # 每轮占安全箱 1 格：开跑前先清一次并读「安全箱: 0/N」的容量 N，之后每 N 轮才进仓库转移
+        transfer_every = 1
         try:
             winutil.activate(game.hwnd)
+            # 开跑前先去仓库清一次安全箱（图标显示「已过期」则先换一个可用的安全箱）
+            self._goto_warehouse(game)
+            capacity = self._transfer_safebox(game)
+            if capacity and capacity > 0:
+                transfer_every = int(capacity)
+            result["safebox_capacity"] = capacity
+            self.log(
+                f"[ticket] 安全箱容量 {capacity if capacity else '未知'}，"
+                f"之后每 {transfer_every} 轮进仓库转移一次"
+            )
+            if not self._esc_to_lobby(game):
+                raise TicketRunError("仓库页按 ESC 未能回到大厅")
             while True:
                 cancel.check()
                 max_rounds = self._max_rounds()
@@ -2004,7 +2300,7 @@ class TicketRunRunner:
                         result["skipped"] = "insufficient_vouchers"
                         if last_info is not None:
                             recorded_state = self._record_recovery(
-                                last_info, last_read_at, voucher
+                                last_info, last_read_at, voucher, account=account
                             )
                             result["voucher_ready_at"] = recorded_state.get(
                                 "ready_at"
@@ -2031,13 +2327,30 @@ class TicketRunRunner:
                 self._dump_safe_ammo(game)
                 self._down_self_and_wait(game, account)
                 self._abandon_match(game)
-                self._goto_warehouse(game)
-                self._transfer_safebox(game)
-                if not self._esc_to_lobby(game):
-                    raise TicketRunError("仓库页按 ESC 未能回到大厅")
                 rounds += 1
                 result["rounds"] = rounds
-                self.log(f"[ticket] 第 {rounds} 轮完成，已回到大厅")
+                if rounds % transfer_every == 0:
+                    # 安全箱已占满 transfer_every 格：进仓库转移一次并刷新容量
+                    self._goto_warehouse(game)
+                    capacity = self._transfer_safebox(game)
+                    if capacity and capacity > 0:
+                        transfer_every = int(capacity)
+                    if not self._esc_to_lobby(game):
+                        raise TicketRunError("仓库页按 ESC 未能回到大厅")
+                    self.log(
+                        f"[ticket] 第 {rounds} 轮完成，已转移安全箱并回到大厅"
+                        f"（每 {transfer_every} 轮转移一次）"
+                    )
+                else:
+                    # 安全箱还没满：不进仓库，直接回大厅开下一轮
+                    # （未知页每 5 秒按一次空格，能跳过「赛季通行证进度」页）
+                    if not self._leave_to_lobby(game):
+                        raise TicketRunError("放弃战斗后未能回到大厅")
+                    self.log(
+                        f"[ticket] 第 {rounds} 轮完成，已回到大厅"
+                        f"（安全箱 {rounds % transfer_every}/{transfer_every}，"
+                        f"满 {transfer_every} 轮再进仓库转移）"
+                    )
         except RunCancelled:
             raise
         except Exception as exc:
@@ -2049,7 +2362,7 @@ class TicketRunRunner:
                 free_count = int(last_info.get("count") or 0)
                 effective = max(0, free_count - (1 if consumed_since_read else 0))
                 state = self._record_recovery(
-                    last_info, last_read_at, effective
+                    last_info, last_read_at, effective, account=account
                 )
                 if state:
                     result["voucher_ready_at"] = state.get("ready_at")

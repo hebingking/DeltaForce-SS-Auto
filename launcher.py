@@ -570,8 +570,10 @@ class Launcher:
             self.log(f"[ticket] 判定是否执行跑图失败: {exc}")
             return None
         try:
-            # 本地记录预计未恢复到 ≥N 张（默认5）时直接跳过，不上号进制式套装页
-            if not self.ticket_run.recovery_ready():
+            # 该账号本地记录预计未恢复到 ≥N 张（默认5）时直接跳过，不上号进制式套装页
+            if not self.ticket_run.recovery_ready(
+                account_key=str((account or {}).get("key") or "")
+            ):
                 return None
         except RunCancelled:
             raise

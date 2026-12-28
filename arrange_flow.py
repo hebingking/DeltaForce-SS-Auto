@@ -52,8 +52,18 @@ OVERLAY_KEYWORDS = (
     "对局数据",
     "WeGame官方助手",
 )
-# 「⋮」在 WeGame 主窗口内的相对位置（与 open_pkg_manager 保持一致）
-MENU_DOT_RATIO = (0.959, 0.909)
+# 「⋮」圆钮在 WeGame 主窗口内的相对位置（实测 1916x1076：中心 @(1841,1000)，距右 75、距底 76）
+MENU_DOT_RATIO = (0.961, 0.930)
+MENU_DOT_MARGIN = (75, 76)  # 距右、距底像素（底部栏贴右下角兜底）
+# ⋮ 圆钮模板（93x93 灰度，裁自 1916x1076 实测截图：灰圆盘 + 三个白点），多尺度匹配适配不同窗口尺寸
+MENU_DOT_TEMPLATE = "menu_dot_icon.png"
+MENU_DOT_ROI = (0.60, 1.0, 0.78, 1.0)  # x0, x1, y0, y1（相对 WeGame 客户区）
+MENU_DOT_SCALES = tuple(round(0.50 + 0.05 * i, 2) for i in range(21))  # 0.50~1.50
+MENU_DOT_THRESHOLD = 0.70
+# 橙色「启动」胶囊右边缘 → ⋮ 圆钮中心的水平距离 / 胶囊宽度（实测 56 / 390 ≈ 0.144）
+MENU_PILL_DX_RATIO = 0.144
+# 旧实现固定像素偏移（1916x1076 窗口实测：启动 OCR 中心 + (226,-22) 落在圆钮内），仅作最后兜底
+MENU_DOT_LEGACY_OFFSET = (226, -22)
 # 整备全流程点顶部「仓库」后可能弹出的通知（对局服务器异常补偿），必须点「确认」才能进仓库
 WAREHOUSE_NOTICE_KEYWORDS = ("对局服务器异常", "邮件补发", "丢失的物资", "指挥部正在核实")
 # 邮箱入口：大厅/地图页顶栏右上角的信封图标（2560x1600 实测中心 @(2324,70)）
@@ -345,47 +355,163 @@ class ArrangeFlowRunner:
             time.sleep(1.5)
         raise ArrangeFlowError("等待 WeGame「启动」按钮超时")
 
-    def open_pkg_manager(self, window, timeout: float = 20.0):
+    @staticmethod
+    def _load_menu_dot_template():
+        path = TPL_DIR / MENU_DOT_TEMPLATE
+        try:
+            data = np.fromfile(str(path), dtype=np.uint8)
+            return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+        except Exception:
+            return None
+
+    def _match_menu_dot(self, image):
+        """模板匹配 WeGame 右下角「⋮」圆钮。返回 (cx, cy, score) 或 None"""
+        tpl = self._load_menu_dot_template()
+        if tpl is None:
+            self.log(f"[flow] 缺少「⋮」模板: {TPL_DIR / MENU_DOT_TEMPLATE}")
+            return None
+        W, H = image.size
+        x0f, x1f, y0f, y1f = MENU_DOT_ROI
+        x0, x1 = int(W * x0f), int(W * x1f)
+        y0, y1 = int(H * y0f), int(H * y1f)
+        gray = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2GRAY)
+        roi = gray[y0:y1, x0:x1]
+        best_score, best_center = -1.0, None
+        for scale in MENU_DOT_SCALES:
+            th = int(round(tpl.shape[0] * scale))
+            tw = int(round(tpl.shape[1] * scale))
+            if th < 8 or tw < 8 or th >= roi.shape[0] or tw >= roi.shape[1]:
+                continue
+            tpl_s = cv2.resize(
+                tpl,
+                (tw, th),
+                interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
+            )
+            res = cv2.matchTemplate(roi, tpl_s, cv2.TM_CCOEFF_NORMED)
+            _, mx, _, loc = cv2.minMaxLoc(res)
+            if mx > best_score:
+                best_score = float(mx)
+                best_center = (x0 + loc[0] + tw / 2.0, y0 + loc[1] + th / 2.0)
+        if best_center is None:
+            return None
+        return best_center[0], best_center[1], best_score
+
+    @staticmethod
+    def _find_start_pill(image):
+        """在 WeGame 窗口底部找橙色「启动」胶囊。返回 (x0, x1, cy) 或 None"""
+        W, H = image.size
+        rgb = np.asarray(image.convert("RGB")).astype(np.int32)
+        y_lo, x_lo = int(H * 0.86), int(W * 0.50)
+        sub = rgb[y_lo:, x_lo:]
+        r, g, b = sub[:, :, 0], sub[:, :, 1], sub[:, :, 2]
+        orange = (r > 200) & (g > 120) & (b < 160) & (r - b > 80)
+        mask = orange.astype(np.uint8)
+        if int(mask.sum()) < 200:
+            return None
+        n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+        if n <= 1:
+            return None
+        best = max(range(1, n), key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        x, y, w, h, _area = stats[best]
+        if w < W * 0.08 or h < H * 0.02:
+            return None
+        return float(x_lo + x), float(x_lo + x + w - 1), float(y_lo + y + h / 2.0)
+
+    def _menu_dot_candidates(self, image, start) -> list[tuple[str, float, float]]:
+        """「⋮」候选点击点，按可靠性排序：
+        模板匹配 → 启动胶囊定位 → 窗口比例 → 右下固定边距 → 旧固定偏移（兜底）。"""
+        W, H = image.size
+        cands: list[tuple[str, float, float]] = []
+        seen: list[tuple[float, float]] = []
+
+        def add(name: str, x: float, y: float) -> None:
+            x = float(np.clip(x, 0, W - 1))
+            y = float(np.clip(y, 0, H - 1))
+            if any(abs(x - sx) < 8 and abs(y - sy) < 8 for sx, sy in seen):
+                return
+            seen.append((x, y))
+            cands.append((name, x, y))
+
+        hit = self._match_menu_dot(image)
+        if hit is not None:
+            cx, cy, score = hit
+            if score >= MENU_DOT_THRESHOLD:
+                self.log(f"[flow] 模板匹配「⋮」@({cx:.0f},{cy:.0f}) score={score:.2f}")
+                add(f"模板匹配 score={score:.2f}", cx, cy)
+            else:
+                self.log(
+                    f"[flow] 模板匹配「⋮」最高分 {score:.2f} 低于阈值 {MENU_DOT_THRESHOLD}，改用其他候选"
+                )
+        pill = self._find_start_pill(image)
+        if pill is not None:
+            px0, px1, pcy = pill
+            add("启动胶囊定位", px1 + (px1 - px0) * MENU_PILL_DX_RATIO, pcy)
+        add("窗口比例", W * MENU_DOT_RATIO[0], H * MENU_DOT_RATIO[1])
+        add("右下边距", W - MENU_DOT_MARGIN[0], H - MENU_DOT_MARGIN[1])
+        if start is not None:
+            dx, dy = MENU_DOT_LEGACY_OFFSET
+            add("旧固定偏移", start.cx + dx, start.cy + dy)
+        return cands
+
+    def _check_pkg_menu(self, window):
+        """OCR 确认 WeGame 菜单里是否已出现「游戏资源包管理」，返回该行或 None"""
+        try:
+            _img, lines = self._ocr(window)
+        except Exception as exc:
+            self.log(f"[flow] 菜单 OCR 失败: {exc}")
+            return None
+        return self._find(lines, "游戏资源包管理", min_score=0.6)
+
+    def open_pkg_manager(self, window, timeout: float = 45.0):
         """点「启动」按钮右侧常驻的「⋮」→ 点「游戏资源包管理」。返回资源包管理窗口。
 
-        实测（2026-12-27）：「⋮」是**常驻**按钮，不依赖鼠标悬停，位于「启动」右侧
-        (+226,-22)，窗口比例约 (0.959, 0.909)。旧实现靠「悬停前后截图 diff 取最右下
-        变化块」会点到 hover 高亮上（实测点到 (1145,768)），菜单根本不弹。
+        实测（2026-12-27，16:10 窗口 1916x1076）：「⋮」是**常驻**按钮（灰圆盘 + 三白点，
+        直径约 81px，中心 @(1841,1000)，距右 75 / 距底 76），不依赖鼠标悬停。
+        旧实现用「启动」OCR 中心 + 固定像素偏移 (+226,-22)，只在 1916x1076 的窗口标定过；
+        换到更小的 WeGame 窗口（失败日志 启动@(1397,850) → 窗口约 1659x914）后偏移不随
+        窗口缩放，落点距圆心约 36px > 圆钮半径约 35px，刚好点在圆钮外，菜单弹不出来，
+        而且旧循环重试点的还是同一个坐标。
+
+        现在按候选点依次点击，每次点击后 OCR 确认菜单出现「游戏资源包管理」才算成功，
+        没出现就换下一个候选；全部候选失败且未超时才进入下一轮重试。
         """
         # 对局结束后可能弹「对局教练」战绩浮窗盖住「⋮」，先清掉
         self.close_overlay_windows(window)
-        _image, lines = self._ocr(window)
-        W, H = _image.size
-        start = self._find(lines, "启动", min_score=0.8)
-        if start is not None:
-            px, py = start.cx + 226, start.cy - 22
-        else:
-            px, py = W * 0.959, H * 0.909
         deadline = time.time() + timeout
-        last_click = 0.0
         while time.time() < deadline:
             cancel.check()
-            if time.time() - last_click > 5.0:
-                self.log(f"[flow] 点击「启动」右侧「⋮」@({px:.0f},{py:.0f})")
-                winutil.click_client(window.hwnd, px, py)
-                last_click = time.time()
-                time.sleep(1.5)
             try:
-                _img2, lines2 = self._ocr(window)
+                image, lines = self._ocr(window)
             except Exception as exc:
-                self.log(f"[flow] 菜单 OCR 失败: {exc}")
-                time.sleep(0.8)
+                self.log(f"[flow] WeGame OCR 失败: {exc}")
+                time.sleep(1.0)
                 continue
-            item = self._find(lines2, "游戏资源包管理", min_score=0.6)
-            if item is not None:
-                self.log(f"[flow] 点击「游戏资源包管理」@({item.cx:.0f},{item.cy:.0f})")
-                winutil.click_client(window.hwnd, item.cx, item.cy)
-                time.sleep(1.5)
-                return self.find_pkg_window()
-            # 菜单没弹：可能是浮窗又盖上来了，重试前再清一次
-            if self.close_overlay_windows(window):
-                last_click = 0.0
-            time.sleep(0.8)
+            W, H = image.size
+            start = self._find(lines, "启动", min_score=0.8)
+            candidates = self._menu_dot_candidates(image, start)
+            self.log(
+                f"[flow] WeGame 窗口 {W}x{H}，「⋮」候选: "
+                + " / ".join(f"{name}@({x:.0f},{y:.0f})" for name, x, y in candidates)
+            )
+            for name, px, py in candidates:
+                if time.time() >= deadline:
+                    break
+                cancel.check()
+                self.log(f"[flow] 点击「启动」右侧「⋮」@({px:.0f},{py:.0f})（{name}）")
+                winutil.click_client(window.hwnd, px, py)
+                time.sleep(1.2)
+                item = self._check_pkg_menu(window)
+                if item is not None:
+                    self.log(f"[flow] 点击「游戏资源包管理」@({item.cx:.0f},{item.cy:.0f})")
+                    winutil.click_client(window.hwnd, item.cx, item.cy)
+                    time.sleep(1.5)
+                    return self.find_pkg_window()
+                self.log(f"[flow] 候选「{name}」点击后未见「游戏资源包管理」菜单")
+                # 菜单没弹：可能是浮窗又盖上来了，清一次再试下一个候选
+                if self.close_overlay_windows(window):
+                    self.log("[flow] 已清理遮挡浮窗，继续尝试")
+                time.sleep(0.3)
+            time.sleep(0.6)
         raise ArrangeFlowError("WeGame 菜单里没找到「游戏资源包管理」")
 
     def find_pkg_window(self, timeout: float = 15.0):

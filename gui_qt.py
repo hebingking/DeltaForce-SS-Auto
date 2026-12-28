@@ -61,6 +61,7 @@ from accounts import (
 )
 from exchange import format_accounts_history
 from planner import compute_schedule
+from ticket_run import estimate_vouchers
 
 AUTOSTART_TASK = "orc-sjz"
 APP_VERSION = "v0.10"
@@ -85,8 +86,18 @@ QFrame#card {
     border: 1px solid #e1e6ed;
     border-radius: 8px;
 }
+QFrame#cardClickable {
+    background-color: #ffffff;
+    border: 1px solid #e1e6ed;
+    border-radius: 8px;
+}
+QFrame#cardClickable:hover {
+    border-color: #8bb8f0;
+    background-color: #f5f9ff;
+}
 QLabel#cardTitle { color: #7a8699; font-size: 8.5pt; }
 QLabel#cardValue { font-size: 14pt; font-weight: 700; color: #16324f; }
+QLabel#cardValueSmall { font-size: 11pt; font-weight: 700; color: #16324f; }
 QPushButton {
     background-color: #ffffff;
     border: 1px solid #dce2ea;
@@ -184,6 +195,86 @@ def _scroll(widget: QWidget) -> QScrollArea:
     return area
 
 
+class _ClickableCard(QFrame):
+    """可点击的统计卡片（新兵券）。"""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+class _TicketDetailDialog(QDialog):
+    """新兵券详情：所有账号各一行（账号名 / 剩余张数 / 下一张恢复时间），打开期间每 2 秒刷新。"""
+
+    def __init__(self, parent, accounts_fn, states_fn):
+        super().__init__(parent)
+        self._accounts_fn = accounts_fn
+        self._states_fn = states_fn
+        self.setWindowTitle("新兵券详情")
+        self.resize(560, 320)
+        layout = QVBoxLayout(self)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["账号名", "剩余张数", "下一张恢复时间"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(
+            _muted("数量按记录张数和恢复周期实时推算，每 2 秒刷新；满 10 张后不再显示恢复时间。")
+        )
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+
+    def showEvent(self, event):
+        self.refresh()
+        self._timer.start(2000)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def refresh(self) -> None:
+        states = self._states_fn()
+        now = datetime.now()
+        rows = []
+        for key, name in self._accounts_fn():
+            est = estimate_vouchers(states.get(key), now)
+            count = est["count"]
+            rows.append(
+                (
+                    name,
+                    "-" if count is None else str(count),
+                    self._format_next(est["next_recover_at"], now),
+                )
+            )
+        self.table.setRowCount(len(rows))
+        for r, values in enumerate(rows):
+            for c, value in enumerate(values):
+                self.table.setItem(r, c, QTableWidgetItem(value))
+
+    @staticmethod
+    def _format_next(dt, now) -> str:
+        if dt is None:
+            return "-"
+        if dt.date() == now.date():
+            return f"{dt:%H:%M:%S}"
+        return f"{dt:%m-%d %H:%M}"
+
+
 class _KeyCaptureEdit(QLineEdit):
     """C4 键位输入框：点击后进入捕获状态，按任意支持的键即填入。"""
 
@@ -264,6 +355,7 @@ class QtSettingsWindow(QMainWindow):
         self._nav_buttons: dict[str, QPushButton] = {}
         self._dash_values: dict[str, QLabel] = {}
         self._dash_recent_text = ""
+        self._ticket_dialog = None
         self.setWindowTitle("三角洲特勤处助手")
         icon_file = _icon_path()
         if icon_file.exists():
@@ -449,17 +541,26 @@ class QtSettingsWindow(QMainWindow):
             ("auto", "自动化状态"),
             ("next", "下次执行"),
             ("exchange", "今日兑换"),
+            ("tickets", "新兵券"),
         ):
-            card = QFrame()
-            card.setObjectName("card")
+            clickable = key == "tickets"
+            card = _ClickableCard() if clickable else QFrame()
+            card.setObjectName("cardClickable" if clickable else "card")
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(14, 10, 14, 12)
             caption = QLabel(title_text)
             caption.setObjectName("cardTitle")
             value = QLabel("-")
-            value.setObjectName("cardValue")
+            value.setObjectName("cardValueSmall" if clickable else "cardValue")
             card_layout.addWidget(caption)
             card_layout.addWidget(value)
+            if clickable:
+                # 新兵券卡片：只显示最多 4 个账号的预计张数，点击弹窗看全部账号详情
+                for label in (caption, value):
+                    label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                value.setWordWrap(True)
+                card.setToolTip("点击查看所有账号新兵券详情")
+                card.clicked.connect(self._show_ticket_dialog)
             cards.addWidget(card, 1)
             self._dash_values[key] = value
         layout.addLayout(cards)
@@ -471,10 +572,16 @@ class QtSettingsWindow(QMainWindow):
         self.dash_table.verticalHeader().setVisible(False)
         self.dash_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.dash_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.dash_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.dash_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.dash_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.dash_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        # 列宽可自由拖拽：时间 / 账号 / 倒计时给足够宽的默认值（ResizeToContents 受 QSS padding
+        # 影响会把「01:03:45」「2时52分」截断成省略号），目标列自动填满剩余宽度
+        dash_header = self.dash_table.horizontalHeader()
+        dash_header.setSectionResizeMode(0, QHeaderView.Interactive)
+        dash_header.setSectionResizeMode(1, QHeaderView.Interactive)
+        dash_header.setSectionResizeMode(2, QHeaderView.Stretch)
+        dash_header.setSectionResizeMode(3, QHeaderView.Interactive)
+        self.dash_table.setColumnWidth(0, 110)
+        self.dash_table.setColumnWidth(1, 90)
+        self.dash_table.setColumnWidth(3, 100)
         plan_layout.addWidget(self.dash_table)
         layout.addWidget(plan_group, 1)
 
@@ -854,8 +961,11 @@ class QtSettingsWindow(QMainWindow):
         self.task_table.setHorizontalHeaderLabels(["时间", "事件"])
         self.task_table.verticalHeader().setVisible(False)
         self.task_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.task_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.task_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        # 时间列加宽且可拖拽（原 ResizeToContents 会把「22:00:59」截断），事件列填满剩余宽度
+        task_header = self.task_table.horizontalHeader()
+        task_header.setSectionResizeMode(0, QHeaderView.Interactive)
+        task_header.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.task_table.setColumnWidth(0, 110)
         layout.addWidget(self.task_table)
         return tab
 
@@ -1862,6 +1972,62 @@ class QtSettingsWindow(QMainWindow):
             msg = ln[20:] if time_part else ln
             self.task_table.setItem(r, 0, QTableWidgetItem(time_part))
             self.task_table.setItem(r, 1, QTableWidgetItem(msg))
+        self._refresh_ticket_card()
+
+    # ---------- 新兵券卡片 / 详情 ----------
+    def _ticket_states(self) -> dict:
+        try:
+            data = json.loads(
+                (self.base_dir / "ticket_state.json").read_text(encoding="utf-8")
+            )
+        except Exception:
+            return {}
+        accounts = data.get("accounts") if isinstance(data, dict) else None
+        if not isinstance(accounts, dict):
+            return {}
+        return {str(k): v for k, v in accounts.items() if isinstance(v, dict)}
+
+    def _ticket_accounts(self) -> list[tuple[str, str]]:
+        """[(账号 key, 显示名)]：配置里的所有账号（按配置顺序），再补上状态文件里多出来的账号"""
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for raw in (self.config.get("accounts") or {}).get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            key = str(raw.get("key") or raw.get("label") or "").strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append((key, str(raw.get("label") or key)))
+        for key, state in self._ticket_states().items():
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((key, str(state.get("label") or key or "默认")))
+        return out
+
+    def _refresh_ticket_card(self) -> None:
+        """新兵券卡片：账号1(数量) 账号2(数量)，最多 4 个；数量按恢复记录实时推算"""
+        label = self._dash_values.get("tickets")
+        if label is None:
+            return
+        states = self._ticket_states()
+        now = datetime.now()
+        parts = []
+        for key, name in self._ticket_accounts()[:4]:
+            count = estimate_vouchers(states.get(key), now)["count"]
+            parts.append(f"{name}({'-' if count is None else count})")
+        label.setText(" ".join(parts) if parts else "-")
+
+    def _show_ticket_dialog(self) -> None:
+        if getattr(self, "_ticket_dialog", None) is None:
+            self._ticket_dialog = _TicketDetailDialog(
+                self, self._ticket_accounts, self._ticket_states
+            )
+        self._ticket_dialog.refresh()
+        self._ticket_dialog.show()
+        self._ticket_dialog.raise_()
+        self._ticket_dialog.activateWindow()
 
     def _refresh_log_data(self) -> None:
         log_path = self.base_dir / "logs" / "app.log"
