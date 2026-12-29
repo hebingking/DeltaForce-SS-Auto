@@ -59,6 +59,7 @@ from accounts import (
     get_accounts,
     normalize_account_item,
 )
+from arrange import ARMOR_TYPES, DEFAULT_ITEMS
 from exchange import format_accounts_history
 from planner import compute_schedule
 from ticket_run import estimate_vouchers
@@ -651,8 +652,129 @@ class QtSettingsWindow(QMainWindow):
         btn_row.addStretch(1)
         btn_row.addWidget(_button("一键自动获取全部（路径 + 游戏 + 物品）", self._auto_all, "primary"))
         layout.addLayout(btn_row)
+
+        # ---- 整备配置（仓库整备）----
+        arrange_group = QGroupBox("整备配置（仓库整备）")
+        ag = QVBoxLayout(arrange_group)
+        ag.addWidget(_muted("胸挂 ×1、背包 ×1 必带（不可取消）；勾选要整备的物品并填数量（数量 0 = 不整备）；双击放入自动进空位，不用选容器"))
+        grid = QGridLayout()
+        for col, text in enumerate(("物品", "启用", "数量")):
+            lab = QLabel(text)
+            lab.setObjectName("muted")
+            grid.addWidget(lab, 0, col)
+        row = 1
+        armor_def = next((it for it in DEFAULT_ITEMS if it.get("action") == "armor"), {})
+        grid.addWidget(QLabel(str(armor_def.get("name") or "甲")), row, 0)
+        grid.addWidget(QLabel("—"), row, 1)
+        armor_holder = QWidget()
+        ah = QHBoxLayout(armor_holder)
+        ah.setContentsMargins(0, 0, 0, 0)
+        ah.setSpacing(6)
+        ah.addWidget(QLabel("上身"))
+        self.arrange_armor_equip_edit = QLineEdit()
+        self.arrange_armor_equip_edit.setFixedWidth(44)
+        ah.addWidget(self.arrange_armor_equip_edit)
+        ah.addWidget(QLabel("进背包"))
+        self.arrange_armor_store_edit = QLineEdit()
+        self.arrange_armor_store_edit.setFixedWidth(44)
+        ah.addWidget(self.arrange_armor_store_edit)
+        ah.addStretch(1)
+        grid.addWidget(armor_holder, row, 2)
+        row += 1
+        grid.addWidget(QLabel("甲种类"), row, 0)
+        type_holder = QWidget()
+        th = QHBoxLayout(type_holder)
+        th.setContentsMargins(0, 0, 0, 0)
+        th.setSpacing(10)
+        self.arrange_armor_type_cbs: dict[str, QCheckBox] = {}
+        for t in ARMOR_TYPES:
+            cb = QCheckBox(str(t.get("name") or t.get("key")))
+            th.addWidget(cb)
+            self.arrange_armor_type_cbs[str(t.get("key"))] = cb
+        th.addStretch(1)
+        grid.addWidget(type_holder, row, 1, 1, 2)
+        row += 1
+        self.arrange_item_rows: dict[str, dict] = {}
+        for it in DEFAULT_ITEMS:
+            if it.get("action") != "double_click":
+                continue
+            key = str(it["key"])
+            grid.addWidget(QLabel(str(it.get("name") or key)), row, 0)
+            cb = QCheckBox()
+            cb.setChecked(bool(it.get("enabled", True)))
+            grid.addWidget(cb, row, 1)
+            cnt = QLineEdit()
+            cnt.setFixedWidth(56)
+            cnt.setText(str(int(it.get("count") or 0)))
+            grid.addWidget(cnt, row, 2)
+            self.arrange_item_rows[key] = {"cb": cb, "count": cnt}
+            row += 1
+        ag.addLayout(grid)
+        th_row = QHBoxLayout()
+        th_row.addWidget(QLabel("识别阈值：定位"))
+        self.arrange_match_th_edit = QLineEdit()
+        self.arrange_match_th_edit.setFixedWidth(56)
+        th_row.addWidget(self.arrange_match_th_edit)
+        th_row.addSpacing(10)
+        th_row.addWidget(QLabel("计数"))
+        self.arrange_count_th_edit = QLineEdit()
+        self.arrange_count_th_edit.setFixedWidth(56)
+        th_row.addWidget(self.arrange_count_th_edit)
+        th_row.addStretch(1)
+        ag.addLayout(th_row)
+        sc_row = QHBoxLayout()
+        sc_row.addWidget(QLabel("每页滚轮格数"))
+        self.arrange_scroll_notches_edit = QLineEdit()
+        self.arrange_scroll_notches_edit.setFixedWidth(44)
+        sc_row.addWidget(self.arrange_scroll_notches_edit)
+        sc_row.addSpacing(8)
+        sc_row.addWidget(QLabel("搜索步长"))
+        self.arrange_search_step_edit = QLineEdit()
+        self.arrange_search_step_edit.setFixedWidth(44)
+        sc_row.addWidget(self.arrange_search_step_edit)
+        sc_row.addSpacing(8)
+        sc_row.addWidget(QLabel("最多扫几屏"))
+        self.arrange_max_pages_edit = QLineEdit()
+        self.arrange_max_pages_edit.setFixedWidth(44)
+        sc_row.addWidget(self.arrange_max_pages_edit)
+        sc_row.addSpacing(8)
+        sc_row.addWidget(QLabel("停稳秒数"))
+        self.arrange_settle_edit = QLineEdit()
+        self.arrange_settle_edit.setFixedWidth(44)
+        sc_row.addWidget(self.arrange_settle_edit)
+        sc_row.addSpacing(8)
+        sc_row.addWidget(QLabel("面板滚动格数"))
+        self.arrange_panel_notches_edit = QLineEdit()
+        self.arrange_panel_notches_edit.setFixedWidth(44)
+        sc_row.addWidget(self.arrange_panel_notches_edit)
+        sc_row.addStretch(1)
+        ag.addLayout(sc_row)
+        reset_row = QHBoxLayout()
+        reset_row.addStretch(1)
+        reset_row.addWidget(_button("恢复整备默认", self._reset_arrange_defaults))
+        ag.addLayout(reset_row)
+        layout.addWidget(arrange_group)
         layout.addStretch(1)
         return _scroll(page)
+
+    def _reset_arrange_defaults(self) -> None:
+        self.arrange_match_th_edit.setText("0.70")
+        self.arrange_count_th_edit.setText("0.82")
+        self.arrange_scroll_notches_edit.setText("15")
+        self.arrange_search_step_edit.setText("8")
+        self.arrange_max_pages_edit.setText("8")
+        self.arrange_settle_edit.setText("1.2")
+        self.arrange_panel_notches_edit.setText("4")
+        armor_def = next((it for it in DEFAULT_ITEMS if it.get("action") == "armor"), {})
+        self.arrange_armor_equip_edit.setText(str(armor_def.get("equip_count", 1)))
+        self.arrange_armor_store_edit.setText(str(armor_def.get("store_count", 3)))
+        for cb in self.arrange_armor_type_cbs.values():
+            cb.setChecked(True)
+        for key, row in self.arrange_item_rows.items():
+            base = next((it for it in DEFAULT_ITEMS if it.get("key") == key), {})
+            row["cb"].setChecked(bool(base.get("enabled", True)))
+            row["count"].setText(str(int(base.get("count") or 0)))
+        self._set_status("已恢复整备默认参数（点「保存配置」生效）")
 
     # ---------- 自动化规则 ----------
     def _build_automation(self) -> QWidget:
@@ -1210,6 +1332,40 @@ class QtSettingsWindow(QMainWindow):
             station = item.get("station")
             if station in self.item_edits:
                 self.item_edits[station].setText(str(item.get("name") or ""))
+        # 整备配置
+        arr = self.config.get("arrange", {}) or {}
+        self.arrange_match_th_edit.setText(str(arr.get("match_threshold", 0.70)))
+        self.arrange_count_th_edit.setText(str(arr.get("count_threshold", 0.82)))
+        self.arrange_scroll_notches_edit.setText(str(arr.get("scroll_notches", 15)))
+        self.arrange_search_step_edit.setText(str(arr.get("search_step", 8)))
+        self.arrange_max_pages_edit.setText(str(arr.get("max_scroll_steps", 8)))
+        self.arrange_settle_edit.setText(str(arr.get("scroll_settle_seconds", 1.2)))
+        self.arrange_panel_notches_edit.setText(str(arr.get("panel_scroll_notches", 4)))
+        cfg_items = {
+            str(it.get("key")): it
+            for it in (arr.get("items") or [])
+            if isinstance(it, dict) and it.get("key")
+        }
+        armor_def = next((it for it in DEFAULT_ITEMS if it.get("action") == "armor"), {})
+        armor_cfg = cfg_items.get("armor", {})
+        self.arrange_armor_equip_edit.setText(
+            str(armor_cfg.get("equip_count", armor_def.get("equip_count", 1)))
+        )
+        self.arrange_armor_store_edit.setText(
+            str(armor_cfg.get("store_count", armor_def.get("store_count", 3)))
+        )
+        types_cfg = {
+            str(t.get("key")): bool(t.get("enabled", True))
+            for t in (armor_cfg.get("types") or [])
+            if isinstance(t, dict) and t.get("key")
+        }
+        for key, cb in self.arrange_armor_type_cbs.items():
+            cb.setChecked(types_cfg.get(key, True))
+        for key, row in self.arrange_item_rows.items():
+            base = next((it for it in DEFAULT_ITEMS if it.get("key") == key), {})
+            item_cfg = cfg_items.get(key, {})
+            row["cb"].setChecked(bool(item_cfg.get("enabled", base.get("enabled", True))))
+            row["count"].setText(str(int(item_cfg.get("count", base.get("count", 0)) or 0)))
         self._refresh_autostart_state()
         self._refresh_shutdown_status()
         try:
@@ -1242,6 +1398,21 @@ class QtSettingsWindow(QMainWindow):
             ticket_min_vouchers = int(self.ticket_min_vouchers_edit.text().strip() or "5")
             arrange_flow_target = int(self.arrange_flow_target_edit.text().strip() or "4")
             arrange_flow_hours = float(self.arrange_flow_hours_edit.text().strip() or "1")
+            arr_match_th = float(self.arrange_match_th_edit.text().strip() or "0.70")
+            arr_count_th = float(self.arrange_count_th_edit.text().strip() or "0.82")
+            arr_scroll_notches = int(self.arrange_scroll_notches_edit.text().strip() or "15")
+            arr_search_step = int(self.arrange_search_step_edit.text().strip() or "8")
+            arr_max_pages = int(self.arrange_max_pages_edit.text().strip() or "8")
+            arr_settle = float(self.arrange_settle_edit.text().strip() or "1.2")
+            arr_panel_notches = int(self.arrange_panel_notches_edit.text().strip() or "4")
+            arr_armor_equip = int(self.arrange_armor_equip_edit.text().strip() or "1")
+            arr_armor_store = int(self.arrange_armor_store_edit.text().strip() or "3")
+            arr_item_values = {}
+            for key, row in self.arrange_item_rows.items():
+                arr_item_values[key] = {
+                    "enabled": bool(row["cb"].isChecked()),
+                    "count": int(row["count"].text().strip() or "0"),
+                }
             qm_limit_text = self.qm_limit_edit.text().strip()
             qm_limit = int(qm_limit_text) if qm_limit_text else None
             qm_restock_buffer = int(self.qm_restock_edit.text().strip() or "0")
@@ -1283,6 +1454,19 @@ class QtSettingsWindow(QMainWindow):
                 raise ValueError
             if not (0 <= arrange_flow_hours <= 24):
                 raise ValueError
+            if not (0.30 <= arr_match_th <= 0.99) or not (0.30 <= arr_count_th <= 0.99):
+                raise ValueError
+            if not (1 <= arr_scroll_notches <= 30) or not (1 <= arr_search_step <= 30):
+                raise ValueError
+            if not (2 <= arr_max_pages <= 50) or not (0 <= arr_settle <= 10):
+                raise ValueError
+            if not (1 <= arr_panel_notches <= 20):
+                raise ValueError
+            if not (0 <= arr_armor_equip <= 2) or not (0 <= arr_armor_store <= 20):
+                raise ValueError
+            for v in arr_item_values.values():
+                if not (0 <= v["count"] <= 50):
+                    raise ValueError
         except ValueError:
             QMessageBox.critical(
                 self,
@@ -1292,6 +1476,8 @@ class QtSettingsWindow(QMainWindow):
                 "游戏内等待 0–600 秒、跑图空闲阈值 0–24 小时，其它不能为负；"
                 "新兵券恢复周期 0.1–48 小时、最低券数 1–10 张；"
                 "自动整备次数 1–20 次、空闲阈值 0–24 小时；"
+                "整备：阈值 0.30–0.99、每页滚轮 1–30、搜索步长 1–30、最多扫 2–50 屏、"
+                "停稳 0–10 秒、面板滚动 1–20、甲上身 0–2、进背包 0–20、物品数量 0–50；"
                 "军需处物品格式为 部门|分类|物品|数量（多条用 ; 分隔，数量可写 max）",
             )
             return
@@ -1329,6 +1515,30 @@ class QtSettingsWindow(QMainWindow):
         self.config.setdefault("arrange", {})["accounts"] = {
             key: bool(cb.isChecked()) for key, cb in self.arrange_boxes.items()
         }
+        arr_cfg = self.config.setdefault("arrange", {})
+        arr_cfg["match_threshold"] = arr_match_th
+        arr_cfg["count_threshold"] = arr_count_th
+        arr_cfg["scroll_notches"] = arr_scroll_notches
+        arr_cfg["search_step"] = arr_search_step
+        arr_cfg["max_scroll_steps"] = arr_max_pages
+        arr_cfg["scroll_settle_seconds"] = arr_settle
+        arr_cfg["panel_scroll_notches"] = arr_panel_notches
+        arr_items_out = []
+        for key, v in arr_item_values.items():
+            arr_items_out.append({"key": key, **v})
+        arr_items_out.append(
+            {
+                "key": "armor",
+                "enabled": True,
+                "equip_count": arr_armor_equip,
+                "store_count": arr_armor_store,
+                "types": [
+                    {"key": k, "enabled": bool(cb.isChecked())}
+                    for k, cb in self.arrange_armor_type_cbs.items()
+                ],
+            }
+        )
+        arr_cfg["items"] = arr_items_out
         self.config.setdefault("arrange_flow", {})
         self.config["arrange_flow"]["auto_enabled"] = bool(self.arrange_flow_auto_cb.isChecked())
         self.config["arrange_flow"]["craft_success_target"] = arrange_flow_target

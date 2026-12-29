@@ -33,17 +33,26 @@ if not TPL_DIR.exists() and _BUNDLE:
     TPL_DIR = __import__("pathlib").Path(_BUNDLE) / "assets" / "templates" / "arrange"
 REF_CELL = 64.0  # 1920x1200 基准下格子间距(px)，模板也按该基准裁切
 RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
-ARMOR_COLS, ARMOR_ROWS = 4, 3  # 背包内占位实测为 4 列 × 3 行 = 12 格（失败会回退试 3×4）
+ARMOR_COLS, ARMOR_ROWS = 4, 3  # 兜底占格（正常按模板尺寸自动算：宽/64 × 高/64）
 
-# 顺序按实测：先双击装备胸挂/背包 -> 拖甲（1 件上身 + 3 件进背包，3 件竖叠占 cols0-3/rows0-8）
-# -> 双击 4.6 子弹（口袋 5 + 胸挂 5 = 10 组）-> 双击全景红点（实测自动进背包剩余格）
-# keywords = OCR 认物品名用的关键词（比模板匹配更能区分相似弹种/配件）
+# 甲的种类（优先级按列表顺序；每种模板横竖各一张，64px/格基准）
+# 占格自动从模板尺寸算出：armor_elite_h.png 256×192 → 4×3，armor_elite_v.png 192×256 → 3×4
+ARMOR_TYPES = [
+    {"key": "armor_elite", "name": "精英防弹背心·阿萨拉", "patterns": ["armor_elite_*.png"]},
+]
+
+# 顺序按实测：先双击装备胸挂/背包（必带）-> 拖甲（按种类优先级凑 上身 + 进背包）
+# -> 双击子弹/配件进容器（自动进 口袋→胸挂→背包 的第一个空位）
+# 胸挂/背包 required=True（GUI 不可取消）；其它 enabled/count 可在 GUI「整备配置」里改
 DEFAULT_ITEMS = [
-    {"key": "chest_rig", "name": "胸挂", "keywords": ["胸挂"], "patterns": ["chest_rig*.png"], "action": "equip", "verify": "胸挂"},
-    {"key": "backpack", "name": "背包", "keywords": ["背包"], "patterns": ["backpack*.png"], "action": "equip", "verify": "背包"},
-    {"key": "armor", "name": "甲", "keywords": ["防弹"], "patterns": ["armor_*.png"], "action": "armor", "equip_count": 1, "store_count": 3, "container": "背包"},
-    {"key": "ammo_46", "name": "4.6 子弹", "keywords": ["4.6"], "patterns": ["ammo_46*.png"], "action": "double_click", "count": 10, "container": "胸挂", "count_threshold": 0.90},
-    {"key": "reddot", "name": "全景红点", "keywords": ["全景红点"], "patterns": ["reddot*.png"], "action": "double_click", "count": 6, "container": "背包"},
+    {"key": "chest_rig", "name": "胸挂", "keywords": ["胸挂"], "patterns": ["chest_rig*.png"], "action": "equip", "verify": "胸挂", "required": True, "enabled": True},
+    {"key": "backpack", "name": "背包", "keywords": ["背包"], "patterns": ["backpack*.png"], "action": "equip", "verify": "背包", "required": True, "enabled": True},
+    {"key": "armor", "name": "甲", "keywords": ["防弹"], "patterns": [], "action": "armor", "equip_count": 1, "store_count": 3, "enabled": True},
+    {"key": "ammo_46", "name": "4.6 子弹", "keywords": ["4.6"], "patterns": ["ammo_46*.png"], "action": "double_click", "count": 10, "count_threshold": 0.90, "enabled": True},
+    {"key": "reddot", "name": "全景红点", "keywords": ["全景红点"], "patterns": ["reddot*.png"], "action": "double_click", "count": 6, "enabled": True},
+    {"key": "ammo_762x51", "name": "7.62x51 子弹", "keywords": ["7.62x51"], "patterns": ["ammo_762x51*.png"], "action": "double_click", "count": 0, "match_threshold": 0.93, "count_threshold": 0.93, "enabled": False},
+    {"key": "ammo_556x45", "name": "5.56x45 子弹", "keywords": ["5.56x45"], "patterns": ["ammo_556x45*.png"], "action": "double_click", "count": 0, "count_threshold": 0.90, "enabled": False},
+    {"key": "ammo_762x54", "name": "7.62x54 子弹", "keywords": ["7.62x54"], "patterns": ["ammo_762x54*.png"], "action": "double_click", "count": 0, "match_threshold": 0.93, "count_threshold": 0.93, "enabled": False},
 ]
 
 
@@ -384,6 +393,28 @@ def _match(gray, tpl, mask, region, scale):
             "w": t2.shape[1], "h": t2.shape[0], "box": (x0 + maxl[0], y0 + maxl[1], t2.shape[1], t2.shape[0])}
 
 
+def _tpl_variants(tpl, mask):
+    """模板原图 + 90° 旋转（非正方形模板横放/竖放都能匹配；正方形不需要旋转）"""
+    out = [(tpl, mask)]
+    if tpl.shape[0] != tpl.shape[1]:
+        out.append((
+            cv2.rotate(tpl, cv2.ROTATE_90_CLOCKWISE),
+            cv2.rotate(mask, cv2.ROTATE_90_CLOCKWISE),
+        ))
+    return out
+
+
+def _box_iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0
+    return inter / (aw * ah + bw * bh - inter + 1e-6)
+
+
 # ---------------------------------------------------------------- 主流程
 class ArrangeRunner:
     """整备（测试）执行器：仓库内动态定位并双击/拖拽摆放物品。"""
@@ -404,14 +435,66 @@ class ArrangeRunner:
         return self.config.get("arrange", {}) or {}
 
     def _items(self) -> list[dict]:
-        raw = self.section.get("items")
-        if not isinstance(raw, list) or not raw:
-            return [dict(item) for item in DEFAULT_ITEMS]
+        """内置物品清单 + config.arrange.items 按 key 合并；配置里新 key 直接追加（支持扩展物品）"""
         merged: dict[str, dict] = {item["key"]: dict(item) for item in DEFAULT_ITEMS}
-        for item in raw:
-            if isinstance(item, dict) and item.get("key") in merged:
-                merged[item["key"]].update(item)
+        raw = self.section.get("items")
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                key = item.get("key")
+                if not key:
+                    continue
+                if key in merged:
+                    merged[key].update(item)
+                else:
+                    merged[key] = dict(item)
         return list(merged.values())
+
+    def _active_items(self) -> list[dict]:
+        """启用的整备物品（enabled=False 或数量为 0 的跳过；胸挂/背包必带）"""
+        out: list[dict] = []
+        for item in self._items():
+            if not item.get("enabled", True):
+                continue
+            action = item.get("action")
+            if action == "double_click":
+                if int(item.get("count") or 0) <= 0:
+                    continue
+            elif action == "armor":
+                if int(item.get("equip_count") or 0) + int(item.get("store_count") or 0) <= 0:
+                    continue
+            out.append(item)
+        return out
+
+    def _armor_types(self, item: dict) -> list[dict]:
+        """甲的种类（按优先级顺序）：内置 ARMOR_TYPES 合并配置 item["types"]（[{key, enabled}]）"""
+        builtin = {t["key"]: dict(t) for t in ARMOR_TYPES}
+        raw = item.get("types")
+        if isinstance(raw, list) and raw:
+            out: list[dict] = []
+            for entry in raw:
+                if not isinstance(entry, dict):
+                    continue
+                key = str(entry.get("key") or "")
+                base = builtin.get(key)
+                if base is None:
+                    if not key:
+                        continue
+                    base = {
+                        "key": key,
+                        "name": str(entry.get("name") or key),
+                        "patterns": list(entry.get("patterns") or []),
+                    }
+                merged = dict(base)
+                if entry.get("name"):
+                    merged["name"] = str(entry["name"])
+                if entry.get("patterns"):
+                    merged["patterns"] = list(entry["patterns"])
+                if entry.get("enabled", True):
+                    out.append(merged)
+            return out
+        return [dict(t) for t in ARMOR_TYPES]
 
     # ---------- 基础 ----------
     def _ocr(self, game):
@@ -553,8 +636,12 @@ class ArrangeRunner:
 
     # ---------- 物品查找（含滚动） ----------
     def _item_templates(self, item: dict) -> list[tuple]:
+        patterns = list(item.get("patterns") or [])
+        if not patterns and item.get("action") == "armor":
+            for t in self._armor_types(item):
+                patterns += list(t.get("patterns") or [])
         found = []
-        for pattern in item.get("patterns") or []:
+        for pattern in patterns:
             for path in sorted(TPL_DIR.glob(pattern)):
                 tpl, mask = _load_tpl(path)
                 if tpl is not None:
@@ -568,18 +655,23 @@ class ArrangeRunner:
         gray = np.asarray(image.convert("L"), dtype=np.float32)
         scale = grid["pitch"] / REF_CELL
         region = grid.get("search") or grid["box"]
-        th = float(self.section.get("match_threshold", 0.70))
+        th = float(
+            item.get("match_threshold")
+            or self.section.get("match_threshold", 0.70)
+        )
         best = None
-        for _name, tpl, mask in tpls:
-            hit = _match(gray, tpl, mask, region, scale)
-            if hit is None:
-                continue
-            if hit["score"] >= th and (best is None or hit["score"] > best["score"]):
-                best = hit
+        for name, tpl, mask in tpls:
+            for t, m in _tpl_variants(tpl, mask):
+                hit = _match(gray, t, m, region, scale)
+                if hit is None:
+                    continue
+                if hit["score"] >= th and (best is None or hit["score"] > best["score"]):
+                    hit["tpl"] = name
+                    best = hit
         return best
 
     def _scan_all(self, image, grid, item, threshold: float | None = None):
-        """当前帧里该物品的**全部**命中（用于统计数量）"""
+        """当前帧里该物品的**全部**命中（用于统计数量；多模板/旋转按外接框 IoU 去重）"""
         tpls = self._item_templates(item)
         if not tpls:
             return []
@@ -591,13 +683,15 @@ class ArrangeRunner:
             else item.get("count_threshold", self.section.get("count_threshold", 0.82))
         )
         raw = []
-        for _name, tpl, mask in tpls:
-            raw += _match_all(gray, tpl, mask, region, scale, th)
+        for name, tpl, mask in tpls:
+            for t, m in _tpl_variants(tpl, mask):
+                for h in _match_all(gray, t, m, region, scale, th):
+                    h["tpl"] = name
+                    raw.append(h)
         raw.sort(key=lambda h: -h["score"])
-        rad = grid["pitch"] * 0.6
         out = []
         for h in raw:
-            if all(abs(h["cx"] - o["cx"]) > rad or abs(h["cy"] - o["cy"]) > rad for o in out):
+            if all(_box_iou(h["box"], o["box"]) < 0.3 for o in out):
                 out.append(h)
         return out
 
@@ -771,7 +865,7 @@ class ArrangeRunner:
 
         返回 {"pages": n, "counts": {key: n}, "hits": {key: [{page,cx,cy,score,pos}]}}
         """
-        items = items or self._items()
+        items = items or self._active_items()
         hint = {"pitch": 0.0}
         image, grid = self._grab_warehouse(game, hint)
         if grid is None:
@@ -1199,9 +1293,13 @@ class ArrangeRunner:
 
     # ---------- 双击放入（子弹/红点） ----------
     def fill_double_click(self, game, item: dict, pitch: float) -> dict:
+        """双击放入：游戏自动放进 口袋→胸挂→背包 第一个能放的格子，不指定容器，
+        只要计数增加（任一容器）就算成功。"""
         name = item.get("name") or item.get("key")
-        label = item.get("container") or "胸挂"
-        need = int(item.get("count") or 1)
+        need = int(item.get("count") or 0)
+        if need <= 0:
+            self.log(f"[arrange] 「{name}」数量为 0，跳过")
+            return {"ok": True, "done": 0, "skipped": True}
         if not self._item_templates(item):
             self.log(f"[arrange] 缺少「{name}」模板（{TPL_DIR}），跳过")
             return {"ok": False, "reason": "no_template", "done": 0}
@@ -1233,8 +1331,6 @@ class ArrangeRunner:
             if dests:
                 done += 1
                 dest = dests[0]
-                if dest != label:
-                    self.log(f"[arrange] 双击「{name}」实际进了「{dest}」（{cur[dest][0]}/{cur[dest][1]}）")
                 self.log(f"[arrange] 放入「{name}」{done}/{need}（{dest} {cur[dest][0]}/{cur[dest][1]}）")
                 before = cur
             elif not any(before.values()):
@@ -1302,6 +1398,14 @@ class ArrangeRunner:
         xl, yl = grid["x_lines"], grid["y_lines"]
         if col + cols >= len(xl) or row + rows >= len(yl):
             return False
+        # 多格块逐格判断：整块平均 std/mean 会把「只被甲占了一条边」的块误判成空格
+        # （实测第 2/3 件甲时产生重叠落点，拖过去游戏拒绝、白白浪费 2 次拖拽）
+        if cols > 1 or rows > 1:
+            for c in range(col, col + cols):
+                for r in range(row, row + rows):
+                    if not ArrangeRunner._is_empty_block(gray, grid, c, r, 1, 1):
+                        return False
+            return True
         x0, x1 = xl[col] + 4, xl[col + cols] - 4
         y0, y1 = yl[row] + 4, yl[row + rows] - 4
         if x1 - x0 < 8 or y1 - y0 < 8:
@@ -1327,104 +1431,176 @@ class ArrangeRunner:
         return spots
 
     def drag_armor(self, game, item: dict, pitch: float) -> dict:
+        """甲：按种类优先级凑「上身 equip_count + 进背包 store_count」件。
+
+        占格由模板尺寸自动算（宽/64 × 高/64 格）；进背包放不下（例如 4×4 甲背包只能放 2 件）
+        就停止并按实际放入数算完成，不报错。
+        """
         name = item.get("name") or item.get("key")
         equip_need = int(item.get("equip_count") or 0)
         store_need = int(item.get("store_count") or 0)
-        container = item.get("container") or "背包"
-        result = {"equipped": 0, "stored": 0}
-        if not self._item_templates(item):
-            self.log(f"[arrange] 缺少「{name}」模板，跳过")
+        types = self._armor_types(item)
+        result: dict = {"equipped": 0, "stored": 0, "types": {}}
+
+        def type_item(t: dict) -> dict:
+            return {
+                "key": item.get("key") or "armor",
+                "name": t.get("name") or t.get("key") or "甲",
+                "patterns": list(t.get("patterns") or []),
+                "action": "armor_type",
+            }
+
+        if not types:
+            self.log(f"[arrange] 未启用任何「{name}」种类，跳过")
+            return {"ok": False, "reason": "no_type", **result}
+        if not any(self._item_templates(type_item(t)) for t in types):
+            self.log(f"[arrange] 缺少「{name}」模板（{TPL_DIR}），跳过")
             return {"ok": False, "reason": "no_template", **result}
+        self.log(
+            "[arrange] 甲种类（按优先级）: "
+            + "、".join(str(t.get("name") or t.get("key")) for t in types)
+            + f"；需要上身 {equip_need} 件 + 进背包 {store_need} 件"
+        )
 
-        # 1) 拖到护甲装备槽
-        for i in range(equip_need):
+        # 1) 拖到护甲装备槽（按种类优先级找）
+        for _i in range(equip_need):
             cancel.check()
-            res = self.find_in_warehouse(game, item)
-            if res is None:
-                self.log(f"[arrange] 找不到「{name}」，装备 {result['equipped']}/{equip_need}")
+            equipped = False
+            for t in types:
+                ti = type_item(t)
+                res = self.find_in_warehouse(game, ti)
+                if res is None:
+                    continue
+                image, grid, hit = res
+                slot = self.armor_slot(image, grid["pitch"])
+                if slot is None:
+                    self.log("[arrange] 没检测到装备槽方块，无法拖护甲上身")
+                    self._dump(game, "armor_slot")
+                    break
+                self.log(
+                    f"[arrange] 拖「{ti['name']}」({hit['cx']:.0f},{hit['cy']:.0f})"
+                    f" → 护甲槽({slot[0]:.0f},{slot[1]:.0f}) score={hit['score']:.2f}"
+                )
+                # 装备成功判定：护甲槽方块区域从空剪影变成护甲图标（区域内画面变化）
+                before_patch = self._patch(image, slot, grid["pitch"])
+                winutil.drag_client(game.hwnd, hit["cx"], hit["cy"], slot[0], slot[1], duration=0.6, steps=16)
+                time.sleep(1.2)
+                image, lines = self._ocr(game)
+                after_patch = self._patch(image, slot, grid["pitch"])
+                diff = self._patch_diff(before_patch, after_patch)
+                if diff >= 6.0:
+                    result["equipped"] += 1
+                    result["types"][t["key"]] = result["types"].get(t["key"], 0) + 1
+                    self.log(
+                        f"[arrange] 护甲槽画面变化 diff={diff:.1f}，护甲已上身"
+                        f"（{result['equipped']}/{equip_need}）"
+                    )
+                    equipped = True
+                else:
+                    self.log(f"[arrange] 护甲槽画面几乎没变 diff={diff:.1f}，可能未装备成功")
+                    self._dump(game, "armor_equip_failed")
                 break
-            image, grid, hit = res
-            slot = self.armor_slot(image, grid["pitch"])
-            if slot is None:
-                self.log("[arrange] 没检测到装备槽方块，无法拖护甲上身")
-                self._dump(game, "armor_slot")
-                break
-            self.log(f"[arrange] 拖「{name}」({hit['cx']:.0f},{hit['cy']:.0f}) → 护甲槽({slot[0]:.0f},{slot[1]:.0f})")
-            # 装备成功判定：护甲槽方块区域从空剪影变成护甲图标（区域内画面变化）
-            before_patch = self._patch(image, slot, grid["pitch"])
-            winutil.drag_client(game.hwnd, hit["cx"], hit["cy"], slot[0], slot[1], duration=0.6, steps=16)
-            time.sleep(1.2)
-            image, lines = self._ocr(game)
-            after_patch = self._patch(image, slot, grid["pitch"])
-            diff = self._patch_diff(before_patch, after_patch)
-            if diff >= 6.0:
-                result["equipped"] += 1
-                self.log(f"[arrange] 护甲槽画面变化 diff={diff:.1f}，护甲已上身（{result['equipped']}/{equip_need}）")
-            else:
-                self.log(f"[arrange] 护甲槽画面几乎没变 diff={diff:.1f}，可能未装备成功")
-                self._dump(game, "armor_equip_failed")
+            if not equipped:
+                if result["equipped"] < equip_need:
+                    self.log(f"[arrange] 找不到可装备的「{name}」，已装备 {result['equipped']}/{equip_need}")
                 break
 
-        # 2) 拖进容器（背包）：先滚中部面板让背包 5×9 整片露出，再把甲拖进空格块
+        # 2) 拖进背包：按种类优先级凑 store_need 件；按该件模板占格找空位，放不下就停
+        space_full = False
         if store_need:
             opened = self.ensure_bag_visible(game, pitch)
             if opened is None:
                 self._dump(game, "armor_bag_scroll")
                 return {"ok": False, "reason": "bag_not_visible", **result}
             image, lines, cgrid = opened
-            for i in range(store_need):
+            for _i in range(store_need):
                 cancel.check()
-                res = self.find_in_warehouse(game, item)
-                if res is None:
-                    self.log(f"[arrange] 找不到「{name}」，已放 {result['stored']}/{store_need}")
-                    break
-                image, grid, hit = res
-                # 拖动前重新看一眼面板（仓库滚动/界面可能小变），仍确保背包网格完整露出
-                image, lines = self._ocr(game)
-                cgrid = self._bag_fully_visible(image, lines, grid["pitch"])
-                if cgrid is None:
-                    opened = self.ensure_bag_visible(game, grid["pitch"])
-                    if opened is None:
-                        break
-                    image, lines, cgrid = opened
-                before = self._counter(lines, "背包")
                 placed = False
-                now = None
-                for fcols, frows in ((ARMOR_COLS, ARMOR_ROWS), (ARMOR_ROWS, ARMOR_COLS)):
-                    spots = self._armor_drop_spots(image, cgrid, fcols, frows)
-                    for cx, cy, col, row in spots[:2]:
+                found_any = False
+                for t in types:
+                    ti = type_item(t)
+                    res = self.find_in_warehouse(game, ti)
+                    if res is None:
+                        continue
+                    found_any = True
+                    image, grid, hit = res
+                    # 拖拽前把鼠标移开（停到滚动条），避免物品浮窗盖住背包空格导致找不到落点
+                    self._park_mouse(game, image)
+                    time.sleep(0.5)
+                    image, lines = self._ocr(game)
+                    cgrid = self._bag_fully_visible(image, lines, grid["pitch"])
+                    if cgrid is None:
+                        opened = self.ensure_bag_visible(game, grid["pitch"])
+                        if opened is None:
+                            break
+                        image, lines, cgrid = opened
+                    p = grid["pitch"]
+                    cols = max(1, int(round(hit["w"] / p)))
+                    rows = max(1, int(round(hit["h"] / p)))
+                    before = self._counter(lines, "背包")
+                    # 实测（2026-12-30）：竖 3×4 的甲拖进背包会被游戏横着放（4×3），
+                    # 按 3×4 找的落点放不进 → 统一优先按「横向」(宽×高) 找空位，
+                    # 横向没空位再回退按原方向找（4×4 横竖相同只试一种）
+                    wide = (max(cols, rows), min(cols, rows))
+                    tall = (min(cols, rows), max(cols, rows))
+                    shapes = [wide] if wide == tall else [wide, tall]
+                    spots = []
+                    for fcols, frows in shapes:
+                        for cx, cy, col, row in self._armor_drop_spots(image, cgrid, fcols, frows):
+                            spots.append((fcols, frows, cx, cy, col, row))
+                    if not spots:
                         self.log(
-                            f"[arrange] 拖「{name}」({hit['cx']:.0f},{hit['cy']:.0f}) → 背包[{row},{col}]"
+                            f"[arrange] 背包放不下「{ti['name']}」（占格 {cols}×{rows}，剩余空间不足），试下一种甲"
+                        )
+                        space_full = True
+                        continue
+                    tried: dict = {}
+                    for fcols, frows, cx, cy, col, row in spots:
+                        if tried.get((fcols, frows), 0) >= 2:
+                            continue
+                        tried[(fcols, frows)] = tried.get((fcols, frows), 0) + 1
+                        self.log(
+                            f"[arrange] 拖「{ti['name']}」({hit['cx']:.0f},{hit['cy']:.0f}) → 背包[{row},{col}]"
                             f" 按 {fcols}×{frows} 落点({cx:.0f},{cy:.0f})"
                         )
                         winutil.drag_client(game.hwnd, hit["cx"], hit["cy"], cx, cy, duration=0.6, steps=18)
                         time.sleep(1.2)
+                        self._park_mouse(game, image)
+                        time.sleep(0.4)
                         image, lines = self._ocr(game)
                         now = self._counter(lines, "背包")
                         if now is not None and before is not None and now[0] > before[0]:
+                            result["stored"] += 1
+                            result["types"][t["key"]] = result["types"].get(t["key"], 0) + 1
+                            self.log(
+                                f"[arrange] 「{ti['name']}」已放入背包 {result['stored']}/{store_need}"
+                                f"（背包 {now[0]}/{now[1]}，占格 {cols}×{rows}）"
+                            )
                             placed = True
                             break
                         self.log(f"[arrange] 背包计数未变（{before} → {now}），换落点重试")
-                        res = self.find_in_warehouse(game, item)
+                        res = self.find_in_warehouse(game, ti)
                         if res is None:
                             break
                         image, grid, hit = res
+                        self._park_mouse(game, image)
+                        time.sleep(0.4)
                         image, lines = self._ocr(game)
                         cg = self._bag_fully_visible(image, lines, grid["pitch"])
                         if cg is not None:
                             cgrid = cg
+                            before = self._counter(lines, "背包")
                     if placed:
                         break
-                if placed:
-                    result["stored"] += 1
-                    self.log(
-                        f"[arrange] 甲已放入背包 {result['stored']}/{store_need}（背包 {now[0]}/{now[1]}）"
-                    )
-                else:
-                    self.log(f"[arrange] 甲拖入背包失败（计数 {before} → {now}）")
-                    self._dump(game, "armor_store_failed")
+                if not placed:
+                    if not found_any:
+                        self.log(f"[arrange] 找不到可放入背包的「{name}」，已放 {result['stored']}/{store_need}")
+                    else:
+                        self.log(
+                            f"[arrange] 背包已放不下更多甲，停止拖拽（实际放入 {result['stored']}/{store_need} 件，按实际数量算完成）"
+                        )
                     break
-        ok = result["equipped"] >= equip_need and result["stored"] >= store_need
+        ok = result["equipped"] >= equip_need and (result["stored"] >= store_need or space_full)
         return {"ok": ok, **result}
 
     # ---------- 主流程 ----------
@@ -1446,14 +1622,14 @@ class ArrangeRunner:
         # 先把仓库从上到下扫一遍：逐屏识别并累加数量，底部大片空格即停
         try:
             inv = self.scan_warehouse(game)
-            for item in self._items():
+            for item in self._active_items():
                 action = item.get("action")
                 if action == "equip":
                     need = 1
                 elif action == "armor":
                     need = int(item.get("equip_count") or 0) + int(item.get("store_count") or 0)
                 else:
-                    need = int(item.get("count") or 1)
+                    need = int(item.get("count") or 0)
                 have = inv["counts"].get(item["key"], 0)
                 flag = "够" if have >= need else "不够（按实际数量执行，不硬凑）"
                 self.log(f"[arrange] 数量检查「{item.get('name')}」需要 {need}，仓库里有 {have} → {flag}")
@@ -1461,7 +1637,7 @@ class ArrangeRunner:
             self.log(f"[arrange] 仓库扫描失败（继续按需查找）: {exc}")
         summary: dict = {"equip": {}, "fill": {}, "armor": {}}
         try:
-            for item in self._items():
+            for item in self._active_items():
                 action = item.get("action")
                 cancel.check()
                 if action == "equip":
@@ -1505,7 +1681,11 @@ def offline(path: str) -> None:
     print("  search region:", [round(v) for v in region])
     for item in DEFAULT_ITEMS:
         found = False
-        for pattern in item.get("patterns") or []:
+        patterns = list(item.get("patterns") or [])
+        if not patterns and item.get("action") == "armor":
+            for t in ARMOR_TYPES:
+                patterns += list(t.get("patterns") or [])
+        for pattern in patterns:
             for p in sorted(TPL_DIR.glob(pattern)):
                 tpl, mask = _load_tpl(p)
                 if tpl is None:
@@ -1519,8 +1699,8 @@ def offline(path: str) -> None:
                         f"@({hit['cx']:.0f},{hit['cy']:.0f}) ≈ 第 {row:.1f} 行/第 {col:.1f} 列"
                     )
                     found = True
-        if not found and not any(TPL_DIR.glob(pt) for pt in item.get("patterns") or []):
-            print(f"  {item['key']:10s} 缺少模板 {item.get('patterns')}")
+        if not found and not any(TPL_DIR.glob(pt) for pt in patterns):
+            print(f"  {item['key']:10s} 缺少模板 {patterns}")
 
 
 if __name__ == "__main__":

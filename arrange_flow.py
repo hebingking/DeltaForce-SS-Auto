@@ -709,6 +709,9 @@ class ArrangeFlowRunner:
             if now - last_action < 1.1:
                 time.sleep(0.35)
                 continue
+            if self._handle_activity_page(lines, image.size):
+                last_action = time.time()
+                continue
             if page == "hub":
                 self.log("[flow] 处于行动基地漫游页，按 Tab 回到大厅主页")
                 winutil.press_key("tab")
@@ -932,6 +935,7 @@ class ArrangeFlowRunner:
         mode_clicks = 0
         last_mode = 0.0
         quiet_since = 0.0
+        last_activity = 0.0
         while time.time() < deadline:
             cancel.check()
             game = self._refresh_game(game)
@@ -953,6 +957,12 @@ class ArrangeFlowRunner:
                     self.log(f"[flow] 已确认未下载资源弹窗 {clicked}/{expect}")
                     time.sleep(1.5)
                     continue
+            # 1.5) 全屏活动页（底部「⎵ 继续」）→ 空格关掉
+            if time.time() - last_activity > 6 and self._handle_activity_page(
+                lines, image.size
+            ):
+                last_activity = time.time()
+                continue
             # 2) 模式详情弹窗「进入游戏」
             if clicked and enter_game_clicks < 2:
                 detail = ticket._find(lines, "进入游戏", min_score=0.7)
@@ -1015,6 +1025,7 @@ class ArrangeFlowRunner:
 
         deadline = time.time() + timeout
         pressed = 0.0
+        last_activity = 0.0
         while time.time() < deadline:
             cancel.check()
             game = self._refresh_game(game)
@@ -1033,6 +1044,9 @@ class ArrangeFlowRunner:
                     self.log("[flow] 已在主页（右下角「行前备战」可见）")
                     return True
             now = time.time()
+            if now - last_activity > 6 and self._handle_activity_page(lines, image.size):
+                last_activity = now
+                continue
             if now - pressed > 3.0:
                 hint = self._find(lines, "返回大厅", min_score=0.6) or self._find(
                     lines, "进入特勤处", min_score=0.6
@@ -1155,6 +1169,9 @@ class ArrangeFlowRunner:
                 continue
             W, H = image.size
             text = self._text(lines)
+            # 0) 全屏活动页（底部「⎵ 继续」）→ 空格关掉
+            if self._handle_activity_page(lines, image.size):
+                continue
             # 1) 通知弹窗优先：点「确认」（y 约束排除正文里的同名文字）
             if any(k in text for k in WAREHOUSE_NOTICE_KEYWORDS):
                 btn = ticket._find_short(
@@ -1255,6 +1272,9 @@ class ArrangeFlowRunner:
             W, H = image.size
             text = self._text(lines)
             now = time.time()
+            # 0) 全屏活动页（底部「⎵ 继续」）→ 空格关掉
+            if self._handle_activity_page(lines, image.size):
+                continue
             # 1) 「重连入局」/「再次加入对局」弹窗
             if "重连入局" in text or "再次加入对局" in text:
                 btn = ticket._find_short(
@@ -1291,6 +1311,124 @@ class ArrangeFlowRunner:
         self.log("[flow] 未能在 Esc 菜单里完成「全面战场」→「重连入局」")
         return False
 
+    def _handle_activity_page(self, lines, size) -> bool:
+        """全屏活动页（底部中央「⎵ 继续」）→ 按空格关掉；返回 True 表示刚按了空格"""
+        from ticket_run import activity_continue_hint
+
+        if not activity_continue_hint(lines, size):
+            return False
+        self.log("[flow] 底部出现「继续」→ 按空格（全屏活动页）")
+        winutil.press_key("space")
+        time.sleep(2.0)
+        return True
+
+    def _space_back_to_lobby(self, game, timeout: float = 60.0) -> bool:
+        """每 5 秒按一次空格（最多 timeout 秒）退到大厅主页。
+
+        空格跳过结算/活动/通行证等页面；回到大厅后可能停在：
+          * 大厅主页（行前备战）→ 成功；
+          * 行动基地（hub，特勤处/部门页）→ 按 Tab 回大厅；
+          * 「开始游戏」页（非烽火地带模式）→ 按 ESC 打开模式菜单，点「烽火地带」回主页；
+          * ESC 模式菜单（烽火地带/全面战场/黑潮爆破/黑鹰坠落）→ 点「烽火地带」。
+        所有页面判断/点击都用 OCR 文字定位，不写死坐标。
+        """
+        ticket = self._ticket()
+        deadline = time.time() + timeout
+        next_space = time.time() + 5
+        next_esc = 0.0
+        next_click = 0.0
+        last_tab = 0.0
+        while time.time() < deadline:
+            cancel.check()
+            game = self._refresh_game(game)
+            try:
+                image, lines = self._ocr(game)
+            except Exception as exc:
+                self.log(f"[flow] 回主页 OCR 失败: {exc}")
+                time.sleep(0.8)
+                continue
+            if lines:
+                page = ticket._page(lines, image.size)
+                text = self._text(lines)
+                now = time.time()
+                if page == "lobby":
+                    self.log("[flow] 已回到大厅主页")
+                    return True
+                if page == "hub":
+                    if now - last_tab > 1.4:
+                        self.log("[flow] 处于行动基地漫游页，按 Tab 回到大厅主页")
+                        winutil.press_key("tab")
+                        last_tab = now
+                        time.sleep(1.0)
+                    continue
+                fire = self._find_firezone_card(lines, image.size)
+                if fire is not None:
+                    if now >= next_click:
+                        ticket._click_line(game, fire, "模式菜单「烽火地带」")
+                        next_click = now + 5.0
+                        time.sleep(1.2)
+                    continue
+                if "开始行动" in text and any(
+                    k in text for k in ("军械库", "特战干员", "载具")
+                ):
+                    if self._is_other_mode_start_page(lines, image.size):
+                        if now >= next_esc:
+                            self.log(
+                                "[flow] 「开始游戏」页（非烽火地带模式），按 ESC 打开模式菜单"
+                            )
+                            winutil.press_key("escape")
+                            next_esc = now + 2.5
+                            time.sleep(1.0)
+                        continue
+                    self.log("[flow] 已在烽火地带大厅（开始游戏页）")
+                    return True
+                if now >= next_space:
+                    self.log("[flow] 未识别到主页，按空格跳过当前页面")
+                    winutil.press_key("space")
+                    next_space = now + 5.0
+            time.sleep(0.8)
+        self.log(f"[flow] 按空格回主页超时（{timeout:g} 秒）")
+        return False
+
+    @staticmethod
+    def _find_firezone_card(lines, size):
+        """ESC 模式菜单左侧的「烽火地带」卡片（同列还有 全面战场/黑潮爆破/黑鹰坠落）"""
+        from arrange import normalize
+
+        W, H = size
+
+        def in_left(line) -> bool:
+            return W * 0.02 < line.cx < W * 0.36 and H * 0.08 < line.cy < H * 0.68
+
+        fire = None
+        others = 0
+        for line in lines:
+            if not in_left(line):
+                continue
+            t = normalize(line.text)
+            if "烽火地带" in t and fire is None:
+                fire = line
+            elif any(k in t for k in ("全面战场", "黑潮爆破", "黑鹰坠落")):
+                others += 1
+        return fire if (fire is not None and others >= 1) else None
+
+    @staticmethod
+    def _is_other_mode_start_page(lines, size) -> bool:
+        """「开始游戏」页（非烽火地带模式）：右下是 攻防/全面战场/黑潮爆破 等 + 开始行动"""
+        from arrange import normalize
+
+        W, H = size
+        text = "".join(normalize(line.text) for line in lines)
+        if "开始行动" not in text or "行前备战" in text:
+            return False
+        if not any(k in text for k in ("军械库", "特战干员", "载具")):
+            return False
+        return any(
+            any(k in normalize(line.text) for k in ("全面战场", "黑潮爆破", "黑鹰坠落", "攻防"))
+            for line in lines
+            if line.cx > W * 0.55 and line.cy > H * 0.55
+        )
+
     def wait_normal_then_down(self, game, account: dict | None, timeout: float = 180.0) -> bool:
         """重连入局后等真正进图 → 直接视角下压 + V 自倒 → 放弃战斗（复用跑券，不扣子弹）。
 
@@ -1305,11 +1443,19 @@ class ArrangeFlowRunner:
         跑券的 IN_GAME_KEYWORDS。
 
         返回："result" = 等待期间出现「撤离失败」结算页（算成功，调用方直接 Alt+F4 退出）；
-        "done" = 正常放弃战斗完成；False = 等进图超时。
+        "done" = 正常放弃战斗完成；
+        "fallback" = 自倒后没出现「等待救援/求援」→ 每 5 秒按空格（最多 60 秒）回大厅
+                     （处理模式菜单/行动基地/开始游戏页），调用方随后进仓库整理一次再结束；
+        False = 等进图超时。
         """
         import re
 
-        from ticket_run import IN_GAME_KEYWORDS, MatchResultReached, TicketRunRunner
+        from ticket_run import (
+            IN_GAME_KEYWORDS,
+            MatchResultReached,
+            TicketRunError,
+            TicketRunRunner,
+        )
 
         ticket = TicketRunRunner(self.config, self.log, self.reader)
         health_re = re.compile(r"\d{1,3}/100")
@@ -1344,8 +1490,24 @@ class ArrangeFlowRunner:
                 try:
                     ticket._down_self_and_wait(game, account, stop_on_result=True)
                 except MatchResultReached:
+                    # 等待期间出现「撤离失败」结算页：算完成，由调用方直接 Alt+F4 退出游戏
                     self.log("[flow] 等待期间出现「撤离失败」结算页，视为成功")
                     return "result"
+                except TicketRunError as exc:
+                    if "未进入倒地" not in str(exc):
+                        raise
+                    # 自倒后没出现「等待救援/求援」：每 5 秒按空格（最多 60 秒）回主页，
+                    # 回到主页后由调用方进仓库触发一次整理仓库再结束
+                    self.log(
+                        f"[flow] 自倒后未出现「等待救援/求援」（{exc}），"
+                        "改为每 5 秒按空格回主页（最多 60 秒）"
+                    )
+                    if not self._space_back_to_lobby(game, timeout=60.0):
+                        self._dump(game, "space_back_lobby_fail")
+                        raise ArrangeFlowError(
+                            "未出现「等待救援/求援」，且按空格 60 秒未能回到主页"
+                        )
+                    return "fallback"
                 ticket._abandon_match(game)
                 return "done"
             time.sleep(0.8)

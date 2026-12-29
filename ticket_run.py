@@ -61,6 +61,27 @@ IN_GAME_KEYWORDS = ("搜索并撤离", "剩余撤离时间", "本局收获", "�
 RESULT_PAGE_KEYWORDS = ("撤离失败", "撤离成功", "淘汰原因")
 
 
+def activity_continue_hint(lines, size) -> bool:
+    """全屏活动页（如「神域华章」等）底部中央的「⎵ 继续」提示。
+
+    活动页名称/内容每次都不一样，唯一稳定信号是底部中央的「继续」；
+    全屏 OCR 对这个小字打分偏低（实测 0.67），所以阈值 0.55 且只认底部中央，
+    避免误匹配正文里的「继续」。
+    """
+    W, H = size
+    for line in lines or []:
+        t = normalize(line.text)
+        if (
+            "继续" in t
+            and len(t) <= 6
+            and line.cy > H * 0.90
+            and W * 0.30 < line.cx < W * 0.70
+            and float(getattr(line, "score", 1.0)) >= 0.55
+        ):
+            return True
+    return False
+
+
 class TicketRunError(RuntimeError):
     pass
 
@@ -649,6 +670,12 @@ class TicketRunRunner:
             if now - last_action < 1.1:
                 time.sleep(0.35)
                 continue
+            if activity_continue_hint(lines, image.size):
+                self.log("[ticket] 底部出现「继续」→ 按空格（全屏活动页）")
+                winutil.press_key("space")
+                last_action = now
+                time.sleep(2.5)
+                continue
             if page == "hub":
                 self.log("[ticket] 处于行动基地漫游页，按 Tab 回到大厅主页")
                 winutil.press_key("tab")
@@ -783,6 +810,13 @@ class TicketRunRunner:
                     last_esc = time.time()
                     time.sleep(1.2)
                     continue
+            if lines and activity_continue_hint(lines, image.size):
+                if time.time() - last_esc > 1.4:
+                    self.log("[ticket] 底部出现「继续」→ 按空格（全屏活动页）")
+                    winutil.press_key("space")
+                    last_esc = time.time()
+                    time.sleep(2.0)
+                continue
             if time.time() - last_esc > 1.4:
                 winutil.press_key("escape")
                 last_esc = time.time()
@@ -1176,6 +1210,26 @@ class TicketRunRunner:
         # 放大后只认出尾部：如 "4R"（7.62x54R）
         return bool(CALIBER_TAIL_RE.fullmatch(text))
 
+    def _ammo_area_bounds(self, lines, size) -> tuple[float, float, float, float]:
+        """弹药堆搜索区 (x_min, x_max, y_min, y_max)。
+
+        16:9（2560×1440 实测）安全箱格子比 16:10 靠上：安全箱标题 y≈1066、格子 y≈1092 起，
+        写死 0.78H(1123) 会把安全箱里的弹药堆（上一轮留下的或刚拖进去的）当成身上的
+        残留堆，导致 `_ammo_done` 永远不成立。有「门禁卡包/安全箱」标题时以标题上沿为下界。
+        """
+        W, H = size
+        if is_16_10(size):
+            return W * 0.36, W * 0.63, H * 0.06, H * 0.70
+        x_min, x_max, y_min = W * 0.27, W * 0.73, H * 0.05
+        y_max = H * 0.72
+        for line in lines or []:
+            t = normalize(line.text)
+            if not (x_min < line.cx < x_max):
+                continue
+            if "门禁卡包" in t or "安全箱" in t:
+                y_max = min(y_max, line.top - 6 * H / 1200)
+        return x_min, x_max, y_min, y_max
+
     def _ammo_stacks(self, lines, size) -> list[dict]:
         """胸挂/口袋/背包里未进安全箱的弹药堆。
 
@@ -1183,21 +1237,7 @@ class TicketRunRunner:
         再用附近数字取数量。常规/增强多份 OCR 结果可直接合并传入，按位置去重。
         """
         W, H = size
-        if is_16_10(size):
-            x_min, x_max, y_min, y_max = (
-                W * 0.36,
-                W * 0.63,
-                H * 0.06,
-                H * 0.70,
-            )
-        else:
-            # 16:9 等比例下背包面板在屏幕上更靠中/更宽，放宽搜索范围避免裁掉边缘格
-            x_min, x_max, y_min, y_max = (
-                W * 0.27,
-                W * 0.73,
-                H * 0.05,
-                H * 0.78,
-            )
+        x_min, x_max, y_min, y_max = self._ammo_area_bounds(lines, size)
         candidates: list[OcrLine] = []
         for line in lines:
             text = normalize(line.text)
@@ -1266,7 +1306,8 @@ class TicketRunRunner:
             y_min, y_max = H * 0.06, H * 0.70
         else:
             x0, x1 = int(W * 0.27), int(W * 0.73)
-            y_min, y_max = H * 0.05, H * 0.78
+            # 16:9 下 0.78H 会盖到安全箱格子（标题 y≈0.74H），收到 0.72H
+            y_min, y_max = H * 0.05, H * 0.72
         anchors: dict[str, float] = {}
         for line in lines:
             t = normalize(line.text)
@@ -1407,6 +1448,12 @@ class TicketRunRunner:
             f"@({x:.0f},{y:.0f}) 按 F"
         )
         time.sleep(1.0)
+        # 鼠标移开：否则悬停浮窗（物品名，如「7.62x54RT46M」）会被常规 OCR
+        # 当成第二个子弹堆，导致一直判「还有 2 堆、未确认成功」
+        try:
+            winutil.move_client(game.hwnd, 40, 40)
+        except Exception:
+            pass
 
     def _peek_ammo_tooltip(self, game, stack: dict, size):
         """鼠标悬停约 1 秒读物品浮窗，判断该格是否弹药并读数量。
@@ -1485,7 +1532,7 @@ class TicketRunRunner:
             if is_16_10(size):
                 b_x0, b_x1, b_y0, b_y1 = W * 0.36, W * 0.63, H * 0.08, H * 0.68
             else:
-                b_x0, b_x1, b_y0, b_y1 = W * 0.27, W * 0.73, H * 0.05, H * 0.74
+                b_x0, b_x1, b_y0, b_y1 = W * 0.27, W * 0.73, H * 0.05, H * 0.72
             if not (b_x0 < line.cx < b_x1 and b_y0 < line.cy < b_y1):
                 continue
             if any(word in text for word in skip_words):
@@ -1666,18 +1713,18 @@ class TicketRunRunner:
             )
         return ok
 
-    def _try_store_big_then_drag(self, game, safe_before) -> bool:
-        """方案 1：大堆 F 进安全箱，小堆拖到安全箱图标。"""
+    def _try_store_big_then_drag(self, game, safe_before):
+        """方案 1：大堆 F 进安全箱，小堆拖到安全箱图标。返回 (ok, 最新 stacks, 最新 safe)"""
         image, lines, stacks, safe = self._inventory_state(game)
         if self._ammo_done(stacks, safe, safe_before):
-            return True
+            return True, stacks, safe
         if not stacks:
-            return False
+            return False, stacks, safe
         _small, big = self._small_and_big(stacks)
         self._hover_and_f(game, big, "方案1：大堆按 F 进安全箱")
         image, lines, stacks, safe = self._inventory_state(game)
         if not stacks:
-            return self._ammo_done(stacks, safe, safe_before)
+            return self._ammo_done(stacks, safe, safe_before), stacks, safe
         small = stacks[0]
         tx, ty = self._safebox_target(lines, image.size)
         sx, sy = small["hover"]
@@ -1688,7 +1735,7 @@ class TicketRunRunner:
         winutil.drag_client(game.hwnd, sx, sy, tx, ty)
         time.sleep(1.0)
         image, lines, stacks, safe = self._inventory_state(game)
-        return self._ammo_done(stacks, safe, safe_before)
+        return self._ammo_done(stacks, safe, safe_before), stacks, safe
 
     def _dump_safe_ammo(self, game) -> None:
         image, lines = self._open_inventory(game)
@@ -1730,7 +1777,8 @@ class TicketRunRunner:
         if not self._try_merge_then_store(
             game, safe_before, (image, lines, stacks, safe)
         ):
-            if not self._try_store_big_then_drag(game, safe_before):
+            ok, stacks, safe = self._try_store_big_then_drag(game, safe_before)
+            if not ok:
                 self._dump(game, "ammo_transfer_fail")
                 raise TicketRunError(
                     f"子弹转移进安全箱失败（安全箱 {safe_before} → {safe}，"
@@ -1909,10 +1957,26 @@ class TicketRunRunner:
             time.sleep(0.9)
         self.log("[ticket] 等待黄色「+」超时，继续执行放弃战斗")
 
-    def _abandon_match(self, game) -> None:
-        deadline = time.time() + 25
+    def _abandon_match(self, game, timeout: float = 60.0) -> None:
+        """放弃战斗并回到大厅（最多 timeout 秒，默认 60）。
+
+        实测（2026-12-28，2560x1600）：等待救援/观战页右下角是「[E] 退出观战」，
+        按 E 直接弹确认框「你仍然有一次被复活机会，是否退出战斗?」[取消][确认]，
+        点「确认」即可退出，不再需要「ESC 菜单 → 放弃战斗」（按 E 3 次还没弹确认框
+        时兜底走旧路径）。
+        点完确认后可能先弹「赛季通行证进度」页（底部「空格 继续」）或结算/过渡页：
+          确认弹窗 → 点「确认」
+          等待救援/观战页（downed）→ 按 E
+          大厅 → 完成；行动基地 hub → 按 Tab 回大厅
+          其它不认识的页面 → 每 5 秒按一次空格
+        """
+        deadline = time.time() + timeout
+        next_space = time.time() + 5
+        next_e = 0.0
+        e_count = 0
         esc_count = 0
         last_esc = 0.0
+        last_tab = 0.0
         while time.time() < deadline:
             cancel.check()
             try:
@@ -1921,11 +1985,25 @@ class TicketRunRunner:
                 self.log(f"[ticket] 放弃战斗 OCR 失败: {exc}")
                 time.sleep(0.6)
                 continue
-            W, H = image.size
             if not lines:
                 time.sleep(0.6)
                 continue
-            # 二次确认弹窗：「战斗仍在继续，确认放弃战斗?」[取消][确认]
+            W, H = image.size
+            text = self._text(lines)
+            page = self._page(lines, image.size)
+            now = time.time()
+            if page == "lobby":
+                self.log("[ticket] 已回到大厅")
+                return
+            if page == "hub":
+                if now - last_tab > 1.4:
+                    self.log("[ticket] 处于行动基地漫游页，按 Tab 回到大厅主页")
+                    winutil.press_key("tab")
+                    last_tab = now
+                    time.sleep(1.0)
+                continue
+            # 确认弹窗：「你仍然有一次被复活机会，是否退出战斗?」[取消][确认]
+            # 以及旧的「战斗仍在继续，确认放弃战斗?」[取消][确认]
             confirm = self._find_short(
                 lines, "确认", min_score=0.7, x_min=W * 0.3, x_max=W * 0.8
             )
@@ -1933,11 +2011,14 @@ class TicketRunRunner:
                 lines, "取消", min_score=0.7, x_min=W * 0.2, x_max=W * 0.8
             )
             if confirm is not None and (
-                cancel_btn is not None or "放弃战斗" in self._text(lines)
+                cancel_btn is not None
+                or "放弃战斗" in text
+                or "退出战斗" in text
             ):
                 self._click_line(game, confirm, "弹窗「确认」")
                 time.sleep(1.3)
-                return
+                continue
+            # 旧 ESC 菜单里的「放弃战斗」按钮（兜底）
             item = self._find_short(
                 lines,
                 "放弃战斗",
@@ -1950,15 +2031,32 @@ class TicketRunRunner:
                 self._click_line(game, item, "「放弃战斗」")
                 time.sleep(1.4)
                 continue
-            if time.time() - last_esc > 1.5 and esc_count < 6:
-                winutil.press_key("escape")
-                esc_count += 1
-                last_esc = time.time()
-                self.log(f"[ticket] 按 ESC 打开菜单（第{esc_count}次）")
-                time.sleep(1.0)
-            time.sleep(0.6)
+            if page == "downed":
+                # 等待救援/观战页：按 E（退出观战）→ 弹确认框
+                if e_count < 3 and now >= next_e:
+                    winutil.press_key("e")
+                    e_count += 1
+                    next_e = now + 1.6
+                    self.log(f"[ticket] 按 E 退出观战（第{e_count}次）")
+                    time.sleep(1.0)
+                    continue
+                # 按 E 几次没弹确认框：兜底走旧路径 ESC 菜单 → 放弃战斗
+                if now - last_esc > 1.5 and esc_count < 6:
+                    winutil.press_key("escape")
+                    esc_count += 1
+                    last_esc = now
+                    self.log(
+                        f"[ticket] 按 E 未弹确认框，按 ESC 打开菜单（第{esc_count}次）"
+                    )
+                    time.sleep(1.0)
+                    continue
+            if now >= next_space:
+                self.log("[ticket] 未识别到大厅页，按空格跳过过渡")
+                winutil.press_key("space")
+                next_space = now + 5.0
+            time.sleep(0.8)
         self._dump(game, "abandon_fail")
-        raise TicketRunError("未能完成「放弃战斗」")
+        raise TicketRunError("放弃战斗后未能回到大厅")
 
     # ---------- 仓库转移 ----------
     def _goto_warehouse(self, game, timeout: float | None = None) -> None:
@@ -2148,59 +2246,6 @@ class TicketRunRunner:
         self._dump(game, "safebox_transfer_fail")
         raise TicketRunError("安全箱转移失败（安全箱仍不为 0）")
 
-    def _leave_to_lobby(self, game, timeout: float | None = None) -> bool:
-        """放弃战斗后回大厅（不进仓库）。
-
-        沿用旧 `_goto_warehouse` 的未知页处理：放弃战斗后游戏可能先弹「赛季通行证进度」页
-        （底部提示「空格 继续」，Esc 关不掉），不认识页面时每 5 秒按一次空格跳过；
-        行动基地漫游页按 Tab；带顶部页签的页面点「开始游戏」。
-        """
-        timeout = timeout or float(self.section.get("warehouse_timeout", 60) or 60)
-        deadline = time.time() + timeout
-        next_space = time.time() + 5
-        last_action = 0.0
-        while time.time() < deadline:
-            cancel.check()
-            try:
-                image, lines = self._ocr(game)
-            except Exception as exc:
-                self.log(f"[ticket] 回大厅 OCR 失败: {exc}")
-                time.sleep(0.8)
-                continue
-            if lines:
-                page = self._page(lines, image.size)
-                now = time.time()
-                if page == "lobby":
-                    return True
-                if page == "hub":
-                    if now - last_action > 1.4:
-                        self.log("[ticket] 处于行动基地漫游页，按 Tab 回到大厅主页")
-                        winutil.press_key("tab")
-                        last_action = now
-                        time.sleep(1.0)
-                    continue
-                if page == "nav_other":
-                    W, H = image.size
-                    tab = self._find_short(
-                        lines,
-                        "开始游戏",
-                        min_score=0.6,
-                        y_max=H * 0.14,
-                        x_min=W * 0.06,
-                        x_max=W * 0.32,
-                    )
-                    if tab is not None and now - last_action > 1.4:
-                        self._click_line(game, tab, "顶部「开始游戏」")
-                        last_action = now
-                        time.sleep(1.2)
-                        continue
-                if now >= next_space:
-                    self.log("[ticket] 未识别到大厅页，按空格跳过过渡")
-                    winutil.press_key("space")
-                    next_space = now + 5.0
-            time.sleep(0.8)
-        return False
-
     def _esc_to_lobby(self, game, timeout: float = 20.0) -> bool:
         deadline = time.time() + timeout
         last_esc = 0.0
@@ -2222,6 +2267,13 @@ class TicketRunRunner:
                         winutil.press_key("tab")
                         last_esc = time.time()
                         time.sleep(1.0)
+                    continue
+                if activity_continue_hint(lines, image.size):
+                    if time.time() - last_esc > 1.3:
+                        self.log("[ticket] 底部出现「继续」→ 按空格（全屏活动页）")
+                        winutil.press_key("space")
+                        last_esc = time.time()
+                        time.sleep(2.0)
                     continue
             if time.time() - last_esc > 1.3:
                 winutil.press_key("escape")
@@ -2326,6 +2378,7 @@ class TicketRunRunner:
                 consumed_since_read = True
                 self._dump_safe_ammo(game)
                 self._down_self_and_wait(game, account)
+                # 按 E 退出观战 → 确认弹窗点确认 → 未知页每 5 秒空格，最多 60 秒回大厅
                 self._abandon_match(game)
                 rounds += 1
                 result["rounds"] = rounds
@@ -2342,10 +2395,7 @@ class TicketRunRunner:
                         f"（每 {transfer_every} 轮转移一次）"
                     )
                 else:
-                    # 安全箱还没满：不进仓库，直接回大厅开下一轮
-                    # （未知页每 5 秒按一次空格，能跳过「赛季通行证进度」页）
-                    if not self._leave_to_lobby(game):
-                        raise TicketRunError("放弃战斗后未能回到大厅")
+                    # 安全箱还没满：不进仓库，放弃战斗后已直接回到大厅
                     self.log(
                         f"[ticket] 第 {rounds} 轮完成，已回到大厅"
                         f"（安全箱 {rounds % transfer_every}/{transfer_every}，"

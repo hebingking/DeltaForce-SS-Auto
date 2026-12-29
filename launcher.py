@@ -28,6 +28,7 @@ from quartermaster import QuartermasterRunner
 from reader import BASE_DIR, LOGIN_KEYWORDS, Reader, find_line, match_score
 from ticket_run import (
     TicketRunRunner,
+    activity_continue_hint,
     is_16_10,
 )
 from weekly import WeeklyClaimRunner
@@ -503,6 +504,11 @@ class Launcher:
             if size is not None and lines and self._is_lobby(lines, size[1]):
                 return True
             if size is not None and lines:
+                if activity_continue_hint(lines, size):
+                    self.log("[launcher] 底部出现「继续」→ 按空格（全屏活动页）")
+                    winutil.press_key("space")
+                    time.sleep(2.0)
+                    continue
                 tab = find_line(lines, "开始游戏", y_max=size[1] * 0.2)
                 if tab is not None:
                     self._click(game, tab)
@@ -1207,15 +1213,49 @@ class Launcher:
         # 进仓库整备前再刷一次窗口句柄（行前备战/下载同样可能触发窗口重建）
         game = getattr(flow, "game", None) or game
         result = self.arrange.run(game, account, manual=True)
+        # 装完东西后仍在仓库页：先整理一波仓库，再按 Esc 回主页重连入局（失败只记日志不阻断）
+        game = getattr(flow, "game", None) or game
+        self.log("[launcher] 装完东西，先在仓库页整理一波仓库")
+        try:
+            self._sort_warehouse(game)
+            self.log("[launcher] 装完东西后的整理仓库完成")
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            self.log(
+                f"[launcher] 装完东西后的整理仓库失败（不阻断，继续重连入局）: {exc}"
+            )
         flow.wait_download_done(game)
         if not flow.esc_to_battlefield_and_reconnect(game, timeout=120):
             raise LaunchError("未能重连入局")
         outcome = flow.wait_normal_then_down(game, account)
         if outcome == "result":
-            # 等待救援期间角色死亡直接进入「撤离失败」结算页：算成功，直接 Alt+F4 退出
+            # 等待期间出现「撤离失败」结算页：算完成 → 直接 Alt+F4 退出游戏
             game = getattr(flow, "game", None) or game
             flow.alt_f4_and_wait_exit(game)
             self.log("[launcher] 出现「撤离失败」结算页 → 已 Alt+F4 退出，整备全流程结束")
+            return result
+        if outcome == "fallback":
+            # 出现「撤离失败」结算页 / 没出现等待救援：已按空格回大厅 → 进仓库触发一次整理仓库再结束
+            game = getattr(flow, "game", None) or game
+            self.log("[launcher] 整备收尾：已按空格回大厅，触发一次整理仓库后结束")
+            try:
+                self._sort_warehouse(game)
+                self.log("[launcher] 整理仓库完成")
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[launcher] 整理仓库失败（不阻断结束）: {exc}")
+        if auto:
+            # 自动整备全流程：结束后退出游戏，不保留游戏窗口（测试按钮仍保留窗口）
+            game = getattr(flow, "game", None) or game
+            try:
+                self._quit_game(game, "整备全流程结束（自动，不保留窗口）")
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[launcher] 自动整备全流程结束后退出游戏失败: {exc}")
+            self.log("[launcher] 整备全流程结束（自动），已退出游戏")
             return result
         self.log("[launcher] 整备全流程结束，保留游戏窗口")
         return result
